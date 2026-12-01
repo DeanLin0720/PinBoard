@@ -1596,7 +1596,9 @@ class BoardFeatures:
             info = self.link_layer.route_info(lid)
             if info is not None:
                 old = self.link_routes.get(lid)
+                ends_pts = link_route.model_points(info[0], info[1], info[4], info[2], info[3])
                 self._link_drag = {"lid": lid, "end": end[1], "model": info[4], "start": lp, "moved": False,
+                                   "other": ends_pts[-1] if end[1] == 0 else ends_pts[0],
                                    "port": None, "old": None if old is None else dict(old, c=list(old["c"]))}
                 self.link_layer.set_hover(lid)
                 return True
@@ -1644,6 +1646,8 @@ class BoardFeatures:
             return
         r = w.logical_rect()
         side, off = link_route.nearest_port((r.left(), r.top(), r.right(), r.bottom()), (lp.x(), lp.y()))
+        if off and self.snap_active():
+            off = self._snap_port(r, side, off, d.get("other"))
         if d["port"] == (side, off):
             return
         d["port"] = (side, off)
@@ -1665,6 +1669,38 @@ class BoardFeatures:
         self.link_routes[lid] = new
         self.link_layer.route_changed(lid)
 
+    # 拖曳連線時的吸附（開著「吸附格點」、沒按 Alt）：先對齊路線上其他段或另一端（拉成直線、消掉小彎），
+    # 再對齊格點的點。
+    LINK_SNAP_PX = 8        # 螢幕像素
+
+    @staticmethod
+    def _grid(v: float) -> float:
+        return round((v - 11.0) / 22.0) * 22.0 + 11.0
+
+    def _snap_seg(self, val: float, pts, i: int, horiz: bool) -> float:
+        tol = self.LINK_SNAP_PX / self.zoom
+        k = 1 if horiz else 0
+        own = {i, i + 1}
+        cands = [p[k] for j, p in enumerate(pts) if j not in own]
+        near = min(cands, key=lambda v: abs(v - val), default=None)
+        if near is not None and abs(near - val) <= tol:
+            return round(near, 1)
+        return self._grid(val)
+
+    def _snap_port(self, r: QRectF, side: int, off: float, other) -> float:
+        """出入口沿著邊的位置：對齊另一端（成一直線）或格點；不超出邊的範圍。"""
+        if side in (0, 2):
+            c, lim, k = r.center().y(), max(0.0, r.height() / 2 - 10), 1
+        else:
+            c, lim, k = r.center().x(), max(0.0, r.width() / 2 - 10), 0
+        v = c + off
+        tol = self.LINK_SNAP_PX / self.zoom
+        if other is not None and abs(other[k] - v) <= tol:
+            v = other[k]
+        else:
+            v = self._grid(v)
+        return round(max(-lim, min(lim, v - c)), 3)
+
     def link_drag_move(self, e) -> None:
         d = self._link_drag
         lp = self.to_logical(e.position())
@@ -1683,6 +1719,8 @@ class BoardFeatures:
         n = len(c)
         a = pts[i]
         val = round((a[1] if d["horiz"] else a[0]) + delta)
+        if self.snap_active():
+            val = self._snap_seg(val, pts, i, d["horiz"])
         straight = n == 1 and abs(pts[1][0] - pts[2][0]) < 1e-6 and abs(pts[1][1] - pts[2][1]) < 1e-6
         if straight and i in (0, 2):
             # 一直線：整條平移成ㄇ字形
