@@ -987,6 +987,15 @@ class Board(BoardFeatures, QWidget):
             for nid in fetch:
                 self.request_preview(nid, notify=len(fetch) == 1)
 
+    def toggle_fold(self, w: NoteWidget) -> None:
+        """長文字便利貼「展開全文／收合」，狀態會記住。"""
+        self._finish_anim()
+        w.note.unfold = 0 if w.note.unfold else 1
+        self.storage.update_note(w.note.id, unfold=w.note.unfold)
+        w.refresh()
+        self.after_note_resized(w)
+        self.update_extent()
+
     def after_note_resized(self, w: NoteWidget) -> None:
         """便利貼高度改變（預覽圖載入、編輯）後重新排列。"""
         if w.note.id not in self.notes or self._is_collapsed_hidden(w.note.id):

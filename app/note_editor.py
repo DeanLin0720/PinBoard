@@ -177,8 +177,9 @@ class NoteEditor(QDialog):
             root.addWidget(self.body_edit)
             self.title_edit.setPlaceholderText("便利貼標題")
             self.body_edit.setPlaceholderText(
-                "輸入內容…\n「- [ ] 」勾選項目　「- 」項目符號　「# 」標題　「> 」引用\n"
-                "**粗體**　*斜體*　~~刪除線~~　`程式碼`　[文字](網址)")
+                "輸入內容…\n「- [ ] 」勾選項目　「- 」項目符號　「1. 」編號　「# 」標題　「> 」引用\n"
+                "**粗體**　*斜體*　~~刪除線~~　==螢光標記==　`程式碼`　[文字](網址)　``` 程式碼區塊\n"
+                "Ctrl+B 粗體　Ctrl+I 斜體　Ctrl+K 連結　Ctrl+Shift+H 螢光　Tab／Shift+Tab 縮排")
             tools = QHBoxLayout()
             tools.setSpacing(6)
             check_btn = QPushButton("☑ 勾選項目")
@@ -465,32 +466,169 @@ class NoteEditor(QDialog):
 
     def eventFilter(self, obj, event):  # noqa: N802
         if obj is self.body_edit and event.type() == QEvent.Type.KeyPress:
-            if event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
-                if event.modifiers() & Qt.KeyboardModifier.ControlModifier:
+            key, mods = event.key(), event.modifiers()
+            ctrl = bool(mods & Qt.KeyboardModifier.ControlModifier)
+            shift = bool(mods & Qt.KeyboardModifier.ShiftModifier)
+            if key in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
+                if ctrl:
                     self._save()
                     return True
-                if not event.modifiers() & Qt.KeyboardModifier.ShiftModifier:
-                    if self._continue_checklist():
+                if not shift:
+                    if self._continue_list():
                         return True
+            elif ctrl and not mods & Qt.KeyboardModifier.AltModifier:
+                if key == Qt.Key.Key_B and not shift:
+                    self._wrap_selection("**")
+                    return True
+                if key == Qt.Key.Key_I and not shift:
+                    self._wrap_selection("*")
+                    return True
+                if key == Qt.Key.Key_H and shift:
+                    self._wrap_selection("==")
+                    return True
+                if key == Qt.Key.Key_K and not shift:
+                    self._insert_link()
+                    return True
+            elif key == Qt.Key.Key_Backtab or (key == Qt.Key.Key_Tab and shift):
+                if self._indent_lines(-1):
+                    return True
+            elif key == Qt.Key.Key_Tab and not ctrl:
+                if self._indent_lines(1):
+                    return True
         return super().eventFilter(obj, event)
 
-    def _continue_checklist(self) -> bool:
-        """在勾選項目行按 Enter：自動接著新增一個勾選項目；空的項目按 Enter 則結束清單。"""
-        from .note_widget import CHECK_RE
+    # ---------------------------------------------------------------- 編輯快捷鍵
+    def _wrap_selection(self, mark: str) -> None:
+        """用 mark 包住選取文字；已經包住就拿掉。沒選取時插入一對 mark，游標放中間。"""
+        ed = self.body_edit
+        c = ed.textCursor()
+        doc = ed.document()
+        n = len(mark)
+        c.beginEditBlock()
+        if c.hasSelection():
+            a, b = c.selectionStart(), c.selectionEnd()
+            sel = c.selectedText()
+            outer = QTextCursor(doc)
+            outer.setPosition(max(0, a - n))
+            outer.setPosition(min(doc.characterCount() - 1, b + n), QTextCursor.MoveMode.KeepAnchor)
+            around = outer.selectedText()
+
+            def wrapped(t: str) -> bool:
+                # 斜體 * 不要誤判成粗體 ** 的一半
+                if len(t) <= 2 * n or not (t.startswith(mark) and t.endswith(mark)):
+                    return False
+                return mark != "*" or not (t.startswith("**") or t.endswith("**"))
+
+            if wrapped(sel):
+                c.insertText(sel[n:-n])
+                c.setPosition(a)
+                c.setPosition(a + len(sel) - 2 * n, QTextCursor.MoveMode.KeepAnchor)
+            elif a >= n and len(around) == len(sel) + 2 * n and wrapped(around):
+                outer.insertText(sel)
+                c.setPosition(a - n)
+                c.setPosition(a - n + len(sel), QTextCursor.MoveMode.KeepAnchor)
+            else:
+                c.insertText(mark + sel + mark)
+                c.setPosition(a + n)
+                c.setPosition(a + n + len(sel), QTextCursor.MoveMode.KeepAnchor)
+        else:
+            c.insertText(mark + mark)
+            c.setPosition(c.position() - n)
+        c.endEditBlock()
+        ed.setTextCursor(c)
+
+    def _insert_link(self) -> None:
+        """Ctrl+K：選取文字變成 [文字]()，選取網址變成 [](網址)，游標放在要填的地方。"""
+        ed = self.body_edit
+        c = ed.textCursor()
+        sel = c.selectedText() if c.hasSelection() else ""
+        c.beginEditBlock()
+        start = c.selectionStart()
+        if sel and is_url(sel.strip()):
+            c.insertText(f"[]({sel.strip()})")
+            c.setPosition(start + 1)
+        elif sel:
+            c.insertText(f"[{sel}]()")
+            c.setPosition(start + len(sel) + 3)
+        else:
+            c.insertText("[]()")
+            c.setPosition(start + 1)
+        c.endEditBlock()
+        ed.setTextCursor(c)
+
+    def _indent_lines(self, direction: int) -> bool:
+        """Tab／Shift+Tab：選取多行或游標在清單行時縮排／取消縮排（兩個空白）。
+        其他情況交回預設（Tab 切換到下一個欄位）。"""
+        from .note_widget import BULLET_RE, CHECK_RE, NUM_RE
+        ed = self.body_edit
+        c = ed.textCursor()
+        doc = ed.document()
+        first = doc.findBlock(c.selectionStart())
+        last = doc.findBlock(c.selectionEnd())
+        if c.hasSelection() and last != first and c.selectionEnd() == last.position():
+            last = last.previous()          # 選到下一行開頭不算那一行
+        multi = first != last
+        if not multi:
+            t = first.text()
+            if not (CHECK_RE.match(t) or BULLET_RE.match(t) or NUM_RE.match(t)):
+                return False
+        c.beginEditBlock()
+        b = first
+        while b.isValid():
+            t = b.text()
+            ec = QTextCursor(b)
+            if direction > 0:
+                if t.strip() or not multi:
+                    ec.insertText("  ")
+            else:
+                k = 0
+                while k < min(2, len(t)) and t[k] == " ":
+                    k += 1
+                if k == 0 and t.startswith("\t"):
+                    k = 1
+                if k:
+                    ec.setPosition(b.position() + k, QTextCursor.MoveMode.KeepAnchor)
+                    ec.removeSelectedText()
+            if b == last:
+                break
+            b = b.next()
+        c.endEditBlock()
+        if multi:
+            sel = QTextCursor(doc)
+            sel.setPosition(first.position())
+            sel.setPosition(last.position() + len(last.text()), QTextCursor.MoveMode.KeepAnchor)
+            ed.setTextCursor(sel)
+        return True
+
+    def _continue_list(self) -> bool:
+        """在勾選項目、項目符號、編號行按 Enter：自動接著下一項（編號 +1）；空的項目按 Enter 則結束清單。"""
+        from .note_widget import BULLET_RE, CHECK_RE, NUM_RE
         cursor = self.body_edit.textCursor()
         if cursor.hasSelection():
             return False
         block = cursor.block()
-        m = CHECK_RE.match(block.text())
-        if not m:
+        text = block.text()
+        if (m := CHECK_RE.match(text)):
+            lead, rest, nxt = m.group(1), m.group(3), m.group(1) + CHECK_PREFIX
+        elif (m := NUM_RE.match(text)):
+            sep = text[m.end(2)]
+            lead, rest = m.group(1), m.group(3)
+            nxt = f"{lead}{int(m.group(2)) + 1}{sep} "
+        elif (m := BULLET_RE.match(text)):
+            lead, rest = m.group(1), m.group(2)
+            marker = text[len(lead)]
+            nxt = f"{lead}{marker} "
+        else:
             return False
-        if not m.group(3).strip():
+        if not rest.strip():
             c = self.body_edit.textCursor()
             c.setPosition(block.position())
-            c.setPosition(block.position() + len(block.text()), QTextCursor.MoveMode.KeepAnchor)
-            c.insertText(m.group(1))
+            c.setPosition(block.position() + len(text), QTextCursor.MoveMode.KeepAnchor)
+            c.insertText(lead)
             return True
-        cursor.insertText("\n" + m.group(1) + CHECK_PREFIX)
+        if cursor.position() - block.position() < len(text) - len(rest):
+            return False                    # 游標在項目符號前面：照常換行
+        cursor.insertText("\n" + nxt)
         self.body_edit.setTextCursor(cursor)
         return True
 

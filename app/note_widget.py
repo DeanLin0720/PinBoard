@@ -44,6 +44,23 @@ CHECK_BOX = 15.0
 
 # 「- [ ] 項目」「- [x] 項目」或「[ ] 項目」
 CHECK_RE = re.compile(r"^(\s*)(?:[-*]\s+)?\[([ xX])\]\s?(.*)$")
+FENCE_RE = re.compile(r"^\s*```(.*)$")          # 程式碼區塊的開頭／結尾
+FOLD_MAX = 300.0      # 長文字：內文超過這個高度（再加上 FOLD_SLACK）時只顯示這麼高
+FOLD_SLACK = 90.0
+FOLD_BAR_H = 26.0
+CODE_PAD = 8.0
+
+
+def fenced_lines(lines: list[str]) -> set[int]:
+    """在 ``` 程式碼區塊裡（含開頭與結尾那行）的行號。"""
+    out, inside = set(), False
+    for i, t in enumerate(lines):
+        if FENCE_RE.match(t):
+            out.add(i)
+            inside = not inside
+        elif inside:
+            out.add(i)
+    return out
 
 
 def toggle_check_line(line: str) -> str | None:
@@ -55,9 +72,13 @@ def toggle_check_line(line: str) -> str | None:
 
 
 def checklist_counts(body: str) -> tuple[int, int]:
-    """回傳 (已完成, 全部) 勾選項目數。"""
+    """回傳 (已完成, 全部) 勾選項目數（程式碼區塊裡的不算）。"""
     done = total = 0
-    for line in body.split("\n"):
+    lines = body.split("\n")
+    code = fenced_lines(lines) if "```" in body else ()
+    for i, line in enumerate(lines):
+        if i in code:
+            continue
         m = CHECK_RE.match(line)
         if m:
             total += 1
@@ -352,10 +373,12 @@ INLINE_RE = re.compile(
     r"|(\[[^\]]+\]\([^)\s]+\))"          # 4 [文字](網址)
     r"|(\*[^*\s][^*]*\*)"                # 5 *斜體*
     r"|((?:https?://|www\.)[^\s<>()（）「」，。]+)"  # 6 網址
+    r"|(==[^=\n]+==)"                    # 7 ==螢光標記==
 )
 LINK_MD_RE = re.compile(r"\[([^\]]+)\]\(([^)\s]+)\)")
 HEADING_RE = re.compile(r"^(#{1,3})\s+(.*)$")
 BULLET_RE = re.compile(r"^(\s*)[-*•]\s+(.*)$")
+NUM_RE = re.compile(r"^(\s*)(\d{1,3})[.)]\s+(.*)$")
 QUOTE_RE = re.compile(r"^>\s?(.*)$")
 RULE_RE = re.compile(r"^\s*(-{3,}|\*{3,}|_{3,})\s*$")
 
@@ -379,6 +402,8 @@ def parse_inline(s: str) -> tuple[str, list[tuple[int, int, str, str | None]]]:
             kind = "link"
         elif m.group(5):
             inner, kind = tok[1:-1], "italic"
+        elif m.group(7):
+            inner, kind = tok[2:-2], "mark"
         else:
             inner, kind, url = tok.rstrip(".,;:!?"), "link", tok.rstrip(".,;:!?")
             tail = tok[len(inner):]
@@ -415,6 +440,8 @@ def make_formats(fmts) -> list:
         elif kind == "link":
             cf.setForeground(QColor(theme.LINK_COLOR))
             cf.setFontUnderline(True)
+        elif kind == "mark":
+            cf.setBackground(theme.mark_bg())
         elif kind == "quote":
             cf.setFontItalic(True)
             cf.setForeground(QColor(theme.TEXT_DIM))
@@ -585,6 +612,8 @@ class NoteWidget(QWidget):
                 self._title_layouts, th = layout_text(n.title.strip(), f.text_title, inner, 15 * f.scale * 1.35)
             self._check_rows = []
             self._md_bullets, self._md_quotes, self._md_rules, self._link_areas = [], [], [], []
+            self._md_numbers, self._code_blocks = [], []
+            self._fold = None
             body = self._preview_body if self._preview_body is not None else n.body
             self._collapsed_summary = None
             if self.preview_hidden() and self._row_drag is None:
@@ -594,8 +623,18 @@ class NoteWidget(QWidget):
                 bh = 20.0
             elif body.strip("\n"):
                 bh = self._layout_body(body, f, inner, 13 * f.scale * 1.6)
+                limit = FOLD_MAX * f.scale
+                if bh > limit + FOLD_SLACK * f.scale and self._row_drag is None:
+                    # 長文字：預設只顯示前面一段，底部「展開全文／收合」
+                    folded = not getattr(n, "unfold", 0)
+                    self._fold = {"folded": folded, "limit": limit, "full": bh,
+                                  "lines": max(1, round((bh - limit) / (13 * f.scale * 1.6)))}
+                    bh = (limit if folded else bh) + 2 + FOLD_BAR_H
             self._title_y = y
             self._body_y = y + th + (6 if th and bh else 0)
+            if self._fold is not None:
+                vis = self._fold["limit"] if self._fold["folded"] else self._fold["full"]
+                self.toggle_rect = QRectF(PAD_X, self._body_y + vis + 2, inner, FOLD_BAR_H)
             for row in self._check_rows:
                 row["box"].translate(0, self._body_y)
                 row["top"] += self._body_y
@@ -694,8 +733,28 @@ class NoteWidget(QWidget):
         strike.setStrikeOut(True)
         ghost = self._row_drag.get("new_index") if self._row_drag else None
         y = 0.0
-        for i in range(idx[0], idx[-1] + 1):
-            m = CHECK_RE.match(lines[i])
+        i, last = idx[0], idx[-1]
+        while i <= last:
+            fence = FENCE_RE.match(lines[i])
+            if fence:
+                # ``` 程式碼區塊：等寬字、深色底，右上角「複製」
+                j = i + 1
+                while j < len(lines) and not FENCE_RE.match(lines[j]):
+                    j += 1
+                code = "\n".join(lines[i + 1:j])
+                mono_h = 11 * f.scale * 1.55
+                tls, ch = layout_text(code, f.mono, inner - 2 * CODE_PAD - 18, mono_h)
+                y += 3
+                rect = QRectF(0, y, inner, max(ch, mono_h) + 2 * CODE_PAD)
+                self._code_blocks.append({"rect": rect, "text": code, "layouts": tls,
+                                          "copy": QRectF(inner - 24, y + 4, 20, 20)})
+                y += rect.height() + 5
+                i = j + 1
+                last = max(last, min(j, len(lines) - 1))
+                continue
+            cur = i
+            i += 1
+            m = CHECK_RE.match(lines[cur])
             if m:
                 checked = m.group(2) in "xX"
                 indent = len(m.group(1).expandtabs(4)) * 6 + HANDLE_EXTRA + CHECK_INDENT
@@ -705,20 +764,26 @@ class NoteWidget(QWidget):
                 self._link_areas += link_rects(tls[0], fm_, indent, y)
                 box = QRectF(indent - CHECK_INDENT, y + (line_h - CHECK_BOX) / 2, CHECK_BOX, CHECK_BOX)
                 rh = max(h, line_h)
-                self._check_rows.append({"line": i, "checked": checked, "box": box, "top": y, "h": rh,
-                                         "indent": indent, "layout": tls[0], "ghost": i == ghost})
-                self._body_layouts.append((tls[0], indent, y, checked, i == ghost))
-            elif RULE_RE.match(lines[i]):
+                self._check_rows.append({"line": cur, "checked": checked, "box": box, "top": y, "h": rh,
+                                         "indent": indent, "layout": tls[0], "ghost": cur == ghost})
+                self._body_layouts.append((tls[0], indent, y, checked, cur == ghost))
+            elif RULE_RE.match(lines[cur]):
                 self._md_rules.append(y + line_h * 0.4)
                 y += line_h * 0.8
                 continue
             else:
-                text, font, lh, indent, extra = lines[i], f.text_body, line_h, 0.0, []
+                text, font, lh, indent, extra = lines[cur], f.text_body, line_h, 0.0, []
                 if (hm := HEADING_RE.match(text)):
                     level = len(hm.group(1))
                     font = (f.h1, f.h2, f.h3)[level - 1]
                     lh = (17, 15, 14)[level - 1] * f.scale * 1.55
                     text = hm.group(2)
+                elif (nm := NUM_RE.match(text)):
+                    label = nm.group(2) + "."
+                    nw = QFontMetricsF(f.text_body).horizontalAdvance(label)
+                    indent = max(22.0, nw + 9) + len(nm.group(1).expandtabs(4)) * 6
+                    text = nm.group(3)
+                    self._md_numbers.append((indent - 6, y, lh, label))
                 elif (bm := BULLET_RE.match(text)):
                     indent = 16.0 + len(bm.group(1).expandtabs(4)) * 6
                     text = bm.group(2)
@@ -1147,6 +1212,12 @@ class NoteWidget(QWidget):
                 text = f"已完成 {done}/{total} 項 · 點 👁 展開"
             p.drawText(r, Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, text)
             return
+        fold = getattr(self, "_fold", None)
+        if fold is not None and fold["folded"]:
+            p.save()
+            p.setClipRect(QRectF(0, 0, self.note.width, self._body_y + fold["limit"]))
+        if getattr(self, "_code_blocks", None):
+            self._paint_code_blocks(p, c, base_opacity)
         if self._body_layouts:
             p.setPen(c["fg"])
             for tl, indent, y, checked, ghost in self._body_layouts:
@@ -1160,6 +1231,13 @@ class NoteWidget(QWidget):
             p.setBrush(ac)
             for bx, by in getattr(self, "_md_bullets", ()):
                 p.drawEllipse(QPointF(PAD_X + bx, self._body_y + by), 2.3, 2.3)
+            if getattr(self, "_md_numbers", None):
+                p.setFont(f.text_body)
+                p.setPen(ac)
+                for nx, ny, nh, label in self._md_numbers:
+                    p.drawText(QRectF(PAD_X, self._body_y + ny, nx, nh),
+                               Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter, label)
+                p.setPen(Qt.PenStyle.NoPen)
             for qy, qh in getattr(self, "_md_quotes", ()):
                 p.drawRoundedRect(QRectF(PAD_X, self._body_y + qy + 2, 3, qh - 4), 1.5, 1.5)
             if getattr(self, "_md_rules", None):
@@ -1187,11 +1265,64 @@ class NoteWidget(QWidget):
                     self._paint_handle(p, c, self._handle_rect(row), self._hover == f"handle:{row['line']}")
             if self._row_drag is not None:
                 self._paint_floating_row(p, f, c, base_opacity)
+        if fold is not None:
+            if fold["folded"]:
+                p.restore()
+                self._paint_fold_fade(p, c, fold)
+            self._paint_fold_bar(p, f, c, fold)
         if self._empty:
             p.setFont(f.placeholder)
             p.setPen(QColor(theme.TEXT_FAINT))
             p.drawText(QRectF(PAD_X, self._title_y, self.note.width - 2 * PAD_X, 20),
                        Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, "（空白便利貼）")
+
+    def _paint_code_blocks(self, p: QPainter, c, base_opacity: float) -> None:
+        f = _Fonts.get()
+        for i, b in enumerate(self._code_blocks):
+            r = b["rect"].translated(PAD_X, self._body_y)
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(theme.code_bg())
+            p.drawRoundedRect(r, 6, 6)
+            p.setPen(QColor(theme.TEXT_SOFT) if theme.MODE != "light" else c["fg"])
+            p.setFont(f.mono)
+            for tl in b["layouts"]:
+                tl.draw(p, QPointF(r.x() + CODE_PAD, r.y() + CODE_PAD))
+            cr = b["copy"].translated(PAD_X, self._body_y)
+            hover = self._hover == f"codecopy:{i}"
+            if hover:
+                p.setPen(Qt.PenStyle.NoPen)
+                p.setBrush(theme.overlay(26))
+                p.drawRoundedRect(cr, 5, 5)
+            icons.paint(p, cr.adjusted(3, 3, -3, -3), "copy", c["ac"] if hover else theme.TEXT_DIM)
+        p.setOpacity(base_opacity)
+
+    def _paint_fold_fade(self, p: QPainter, c, fold) -> None:
+        """折疊處的漸層，讓文字自然淡出。"""
+        from PySide6.QtGui import QLinearGradient
+        bottom = self._body_y + fold["limit"]
+        top = bottom - 34
+        g = QLinearGradient(0, top, 0, bottom)
+        clear = QColor(c["bg"])
+        clear.setAlpha(0)
+        g.setColorAt(0, clear)
+        g.setColorAt(1, QColor(c["bg"]))
+        p.fillRect(QRectF(1, top, self.note.width - 2, bottom - top), g)
+
+    def _paint_fold_bar(self, p: QPainter, f: _Fonts, c, fold) -> None:
+        r = self.toggle_rect
+        hover = self._hover == "fold"
+        line = QColor(c["fg"])
+        line.setAlphaF(0.14)
+        p.setPen(QPen(line, 1))
+        p.drawLine(QPointF(r.left(), r.top() + 0.5), QPointF(r.right(), r.top() + 0.5))
+        if hover:
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(theme.overlay(18))
+            p.drawRoundedRect(r.adjusted(-4, 2, 4, 0), 6, 6)
+        p.setFont(f.meta)
+        p.setPen(QColor(c["ac"]) if hover else QColor(theme.TEXT_DIM))
+        text = f"▾ 展開全文（還有約 {fold['lines']} 行）" if fold["folded"] else "▴ 收合長文字"
+        p.drawText(r.adjusted(0, 2, 0, 0), Qt.AlignmentFlag.AlignCenter, text)
 
     def _paint_handle(self, p: QPainter, c, r: QRectF, strong: bool) -> None:
         col = QColor(c["ac"] if strong else theme.TEXT_DIM)
@@ -1374,6 +1505,14 @@ class NoteWidget(QWidget):
                 and PAD_Y + HEADER_H < lp.y() <= self.logical_h):
             return "resize"
         if self.note.type == "text":
+            fold = getattr(self, "_fold", None)
+            if fold is not None and self.toggle_rect.contains(lp):
+                return "fold"
+            if fold is not None and fold["folded"] and lp.y() > self._body_y + fold["limit"]:
+                return None          # 折疊起來看不到的部分
+            for i, b in enumerate(getattr(self, "_code_blocks", ())):
+                if b["copy"].translated(PAD_X, self._body_y).adjusted(-2, -2, 2, 2).contains(lp):
+                    return f"codecopy:{i}"
             row = self._row_at(lp)
             if row is not None and self._handle_rect(row).contains(lp):
                 return f"handle:{row['line']}"
@@ -1402,7 +1541,7 @@ class NoteWidget(QWidget):
             self.setCursor(Qt.CursorShape.SizeHorCursor)
         elif (hit or "").startswith("handle:"):
             self.setCursor(Qt.CursorShape.SizeVerCursor)
-        elif hit == "url" or (hit or "").startswith(("check:", "mdlink:")):
+        elif hit in ("url", "fold") or (hit or "").startswith(("check:", "mdlink:", "codecopy:")):
             self.setCursor(Qt.CursorShape.PointingHandCursor)
         elif not self.dragging:
             self.setCursor(Qt.CursorShape.OpenHandCursor)
@@ -1414,6 +1553,8 @@ class NoteWidget(QWidget):
             self.setToolTip("已釘選：不能拖曳，也不會被自動排列移動\n點一下取消釘選")
         elif hit == "resize":
             self.setToolTip("左右拖曳調整寬度；雙擊恢復預設寬度")
+        elif (hit or "").startswith("codecopy:"):
+            self.setToolTip("複製程式碼")
         elif hit == "eye" and self.note.type == "text":
             self.setToolTip("展開清單" if self.preview_hidden() else "收合清單")
         elif hit == "eye":
@@ -1444,7 +1585,7 @@ class NoteWidget(QWidget):
                 self._press_target = hit
                 self._press_pos = e.position()
                 self._press_event = e.clone()
-            elif hit in ("close", "eye", "pin") or (hit or "").startswith("check:"):
+            elif hit in ("close", "eye", "pin", "fold") or (hit or "").startswith(("check:", "codecopy:")):
                 self._press_target = hit
             elif hit == "filebox":
                 self._press_target = "filebox"
@@ -1516,6 +1657,17 @@ class NoteWidget(QWidget):
             QDesktopServices.openUrl(to_qurl(self.note.body))
         elif target and target.startswith("mdlink:") and hit == target:
             QDesktopServices.openUrl(to_qurl(self._link_url(target)))
+        elif target == "fold" and hit == "fold":
+            self.board.toggle_fold(self)
+            hit = self._hit(e.position())
+        elif target and target.startswith("codecopy:") and hit == target:
+            try:
+                code = self._code_blocks[int(target.split(":")[1])]["text"]
+            except (IndexError, ValueError):
+                code = None
+            if code is not None:
+                QApplication.clipboard().setText(code)
+                self.board.message.emit("已複製程式碼")
         elif target and target.startswith("check:") and hit == target:
             self.board.toggle_check(self, int(target.split(":")[1]))
             hit = self._hit(e.position())

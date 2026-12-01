@@ -173,6 +173,13 @@ def overlay(alpha: int) -> QColor:
     return QColor(255, 255, 255, alpha) if MODE != "light" else QColor(0, 0, 0, max(8, round(alpha * 0.7)))
 
 
+def mark_bg() -> QColor:
+    """==螢光標記== 的底色。"""
+    if MODE == "light":
+        return QColor(255, 208, 0, 115)
+    return QColor(240, 200, 60, 120 if STYLE == "contrast" else 80)
+
+
 def code_bg() -> QColor:
     return QColor(0, 0, 0, 80) if MODE != "light" else QColor(0, 0, 0, 20)
 

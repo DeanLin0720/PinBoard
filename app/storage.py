@@ -35,7 +35,8 @@ CREATE TABLE IF NOT EXISTS notes (
     board_id    INTEGER NOT NULL DEFAULT 1,    -- 所屬佈告欄
     archived    INTEGER NOT NULL DEFAULT 0,    -- 封存（不顯示在面板，也不會被自動清除）
     repeat      TEXT NOT NULL DEFAULT '',      -- 重複提醒：'' / daily / weekdays / weekly / monthly
-    ocr_text    TEXT NOT NULL DEFAULT ''       -- 圖片文字辨識結果（供搜尋）
+    ocr_text    TEXT NOT NULL DEFAULT '',      -- 圖片文字辨識結果（供搜尋）
+    unfold      INTEGER NOT NULL DEFAULT 0     -- 長文字：1 = 展開全文（預設只顯示前面一段）
 );
 
 CREATE TABLE IF NOT EXISTS groups (
@@ -98,7 +99,8 @@ CREATE TABLE IF NOT EXISTS settings (
 """
 
 _UPDATABLE = {"type", "color", "title", "body", "image_path", "x", "y", "width", "z", "hide_preview",
-              "tags", "pinned", "due_at", "reminded", "board_id", "archived", "repeat", "ocr_text"}
+              "tags", "pinned", "due_at", "reminded", "board_id", "archived", "repeat", "ocr_text",
+              "unfold"}
 
 
 def now_iso() -> str:
@@ -129,6 +131,7 @@ class Note:
     archived: int = 0
     repeat: str = ""
     ocr_text: str = ""
+    unfold: int = 0
 
     def tag_list(self) -> list[str]:
         return [t for t in (s.strip() for s in self.tags.split(",")) if t]
@@ -221,7 +224,8 @@ class Storage:
                            ("board_id", "INTEGER NOT NULL DEFAULT 1"),
                            ("archived", "INTEGER NOT NULL DEFAULT 0"),
                            ("repeat", "TEXT NOT NULL DEFAULT ''"),
-                           ("ocr_text", "TEXT NOT NULL DEFAULT ''")):
+                           ("ocr_text", "TEXT NOT NULL DEFAULT ''"),
+                           ("unfold", "INTEGER NOT NULL DEFAULT 0")):
             if name not in cols:
                 self.conn.execute(f"ALTER TABLE notes ADD COLUMN {name} {decl}")
         # 舊版 notes 表的 CHECK 不含新的便利貼類型（'file'、'section'）：重建資料表。
