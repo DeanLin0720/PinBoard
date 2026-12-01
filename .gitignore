@@ -10,7 +10,7 @@ __pycache__/
 
 # 開發時產生的使用者資料（不要上傳）
 pinboard.db*
-images/
+/images/
 backups/
 data/
 

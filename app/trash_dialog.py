@@ -95,7 +95,7 @@ class TrashDialog(QDialog):
             label = theme.TYPE_LABELS.get(n.type, "")
             when = _archived_text(n.updated_at) if self.archive else _deleted_text(n.updated_at)
             item = QListWidgetItem(f"{name}\n{label} · {when}")
-            item.setIcon(icons.icon({"img": "image", "section": "sort"}.get(n.type, n.type),
+            item.setIcon(icons.icon({"img": "image"}.get(n.type, n.type),
                                     theme.note_colors(n.color)["ac"], 18))
             item.setData(Qt.ItemDataRole.UserRole, n.id)
             item.setToolTip(n.body[:300] if n.type != "img" else name)

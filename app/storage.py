@@ -52,7 +52,9 @@ CREATE TABLE IF NOT EXISTS groups (
     updated_at  TEXT NOT NULL,
     deleted     INTEGER NOT NULL DEFAULT 0,
     collapsed   INTEGER NOT NULL DEFAULT 0,  -- 群組是否收合
-    board_id    INTEGER NOT NULL DEFAULT 1   -- 所屬佈告欄
+    board_id    INTEGER NOT NULL DEFAULT 1,  -- 所屬佈告欄
+    parent_id   INTEGER,                     -- 子群組：所屬的上層群組（只有一層）
+    hidden_ids  TEXT NOT NULL DEFAULT ''     -- 收合時藏起來的便利貼 id（逗號分隔）
 );
 
 CREATE TABLE IF NOT EXISTS boards (
@@ -146,6 +148,8 @@ class Group:
     deleted: int = 0
     collapsed: int = 0
     board_id: int = 1
+    parent_id: int | None = None
+    hidden_ids: str = ""
 
 
 @dataclass
@@ -156,7 +160,7 @@ class BoardInfo:
     created_at: str
 
 
-_GROUP_UPDATABLE = {"kind", "name", "color", "x", "y", "width", "height", "z", "collapsed", "board_id"}
+_GROUP_UPDATABLE = {"kind", "name", "color", "x", "y", "width", "height", "z", "collapsed", "board_id", "parent_id", "hidden_ids"}
 
 
 def parse_tags(text: str) -> str:
@@ -213,13 +217,22 @@ class Storage:
                 self.conn.execute(f"ALTER TABLE notes ADD COLUMN {name} {decl}")
         # 舊版 notes 表的 CHECK 不含新的便利貼類型（'file'、'section'）：重建資料表。
         # 先補齊欄位再重建，並複製「所有」欄位，保留 id 與全部資料；重建前先自動備份一份。
-        row = self.conn.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='notes'").fetchone()
-        if row and "'section'" not in row[0]:
+        backed_up = False
+
+        def backup_once():
+            nonlocal backed_up
+            if backed_up:
+                return
+            backed_up = True
             self.conn.commit()
             try:
                 self.backup(tag="-before-upgrade")
             except Exception:  # noqa: BLE001 - 備份失敗不阻擋升級（資料表重建本身在交易內）
                 pass
+
+        row = self.conn.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='notes'").fetchone()
+        if row and "'section'" not in row[0]:
+            backup_once()
             create = SCHEMA.split("CREATE TABLE IF NOT EXISTS groups")[0]
             names = ", ".join(r[1] for r in self.conn.execute("PRAGMA table_info(notes)"))
             self.conn.executescript(
@@ -232,6 +245,12 @@ class Storage:
         cols = {r[1] for r in self.conn.execute("PRAGMA table_info(groups)")}
         if "board_id" not in cols:
             self.conn.execute("ALTER TABLE groups ADD COLUMN board_id INTEGER NOT NULL DEFAULT 1")
+        if "parent_id" not in cols:
+            # v1.1.0 以前：載入時會把分區標題轉成子群組，先留一份升級前的備份
+            backup_once()
+            self.conn.execute("ALTER TABLE groups ADD COLUMN parent_id INTEGER")
+        if "hidden_ids" not in cols:
+            self.conn.execute("ALTER TABLE groups ADD COLUMN hidden_ids TEXT NOT NULL DEFAULT ''")
 
     def close(self) -> None:
         self.conn.close()
@@ -373,6 +392,18 @@ class Storage:
                 self.remove_image_if_unused(r["image_path"])
         return len(rows)
 
+    def drop_hidden_sections(self) -> None:
+        """v1.1.0 的分區標題已改成子群組：垃圾桶與封存裡的舊分區標題直接清掉。"""
+        self.conn.execute("DELETE FROM notes WHERE type = 'section' AND (deleted = 1 OR archived = 1)")
+        self.conn.commit()
+
+    def drop_note(self, note_id: int) -> None:
+        """直接刪除一筆便利貼（轉換舊分區標題用，不進垃圾桶）。"""
+        self.conn.execute("DELETE FROM notes WHERE id = ?", (note_id,))
+        self.conn.execute("DELETE FROM links WHERE src = ? OR dst = ?", (note_id, note_id))
+        self.conn.execute("DELETE FROM note_history WHERE note_id = ?", (note_id,))
+        self.conn.commit()
+
     # ------------------------------------------------------------ groups
     def all_groups(self) -> list[Group]:
         rows = self.conn.execute("SELECT * FROM groups WHERE deleted = 0 AND board_id = ? ORDER BY z, id",
@@ -385,15 +416,15 @@ class Storage:
 
     def add_group(self, name: str, color: str = "yellow", x: float = 0.0, y: float = 0.0,
                   width: float = 520.0, height: float = 360.0, kind: str = "custom",
-                  z: int | None = None) -> Group:
+                  z: int | None = None, parent_id: int | None = None) -> Group:
         if z is None:
             v = self.conn.execute("SELECT MAX(z) FROM groups WHERE deleted = 0").fetchone()[0]
             z = (int(v) if v is not None else 0) + 1
         ts = now_iso()
         cur = self.conn.execute(
-            "INSERT INTO groups (kind, name, color, x, y, width, height, z, created_at, updated_at, board_id)"
-            " VALUES (?,?,?,?,?,?,?,?,?,?,?)",
-            (kind, name, color, max(0.0, x), max(0.0, y), width, height, z, ts, ts, self.board_id),
+            "INSERT INTO groups (kind, name, color, x, y, width, height, z, created_at, updated_at, board_id,"
+            " parent_id) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+            (kind, name, color, max(0.0, x), max(0.0, y), width, height, z, ts, ts, self.board_id, parent_id),
         )
         self.conn.commit()
         return self.get_group(cur.lastrowid)  # type: ignore[return-value]

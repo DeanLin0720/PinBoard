@@ -4,6 +4,7 @@ from __future__ import annotations
 import math
 from collections import deque
 from pathlib import Path
+from types import SimpleNamespace
 
 from PySide6.QtCore import (QEasingCurve, QMimeData, QPoint, QPointF, QRect, QRectF, QSize, Qt, QTimer, QUrl,
                             QVariantAnimation, Signal)
@@ -50,6 +51,18 @@ class _PosEvent:
 
     def position(self) -> QPointF:
         return QPointF(self._w.mapFromGlobal(self._g))
+
+
+class _Block:
+    """上層群組排版時把子群組當成一塊，介面和便利貼相同（note.id/x/width、logical_h、logical_rect）。"""
+
+    def __init__(self, gid: int, rect: QRectF, vis_h: float):
+        self.note = SimpleNamespace(id=("g", gid), x=rect.x(), width=rect.width())
+        self.logical_h = vis_h
+        self._rect = QRectF(rect.x(), rect.y(), rect.width(), vis_h)
+
+    def logical_rect(self) -> QRectF:
+        return QRectF(self._rect)
 
 
 class Board(BoardFeatures, QWidget):
@@ -110,12 +123,10 @@ class Board(BoardFeatures, QWidget):
         for note in self.storage.all_notes():   # 依 z 由小到大建立，後建立者在上層
             self._make_widget(note)
         self._lower_groups()
-        self._apply_sections()
-        for g in list(self.groups.values()):
-            if g.collapsed:
-                self._hide_collapsed_members(g)
+        self._convert_sections()
+        self._hide_all_collapsed()
         # 啟動時整理一次：群組內依欄位排列、面板上互不重疊（直接到位，不播動畫）
-        self.relayout_groups([g for g in self.groups.values() if not g.collapsed])
+        self.relayout_groups([g for g in self.groups.values() if not g.collapsed and self.parent_of(g) is None])
         self._finish_anim()
         self.refresh_group_counts()
         self.update_extent()
@@ -173,7 +184,6 @@ class Board(BoardFeatures, QWidget):
         ids = [w.note.id for w in ws if w.note.id in self.notes]
         if not ids or board_id == self.storage.board_id:
             return
-        self._open_sections_for(ids)
         self._finish_anim()
         src = {g.group.id: g for w in ws if (g := self._group_at(w.logical_rect().center())) is not None
                and not g.collapsed}
@@ -182,8 +192,7 @@ class Board(BoardFeatures, QWidget):
             w = self.notes.pop(i)
             w.hide()
             w.deleteLater()
-            for hidden in self._collapsed_hidden.values():
-                hidden.discard(i)
+        self._forget_hidden(ids)
         self.selection -= set(ids)
         if src:
             self.relayout_groups(list(src.values()))
@@ -208,8 +217,9 @@ class Board(BoardFeatures, QWidget):
         return g
 
     def _lower_groups(self) -> None:
-        """群組永遠在便利貼下層；z 較大的群組在較上層。連線圖層在最上面。"""
-        for g in sorted(self.groups.values(), key=lambda g: (g.group.z, g.group.id), reverse=True):
+        """群組永遠在便利貼下層；子群組在上層群組上方；z 較大的群組在較上層。連線圖層在最上面。"""
+        for g in sorted(self.groups.values(), key=lambda g: (self.parent_of(g) is not None, g.group.z, g.group.id),
+                        reverse=True):
             g.lower()
         self.raise_top_layers()
 
@@ -286,7 +296,7 @@ class Board(BoardFeatures, QWidget):
 
     # ================================================================== 篩選與搜尋
     def _passes_filter(self, w: NoteWidget) -> bool:
-        if self.filter_type != "all" and w.note.type not in (self.filter_type, "section"):
+        if self.filter_type != "all" and w.note.type != self.filter_type:
             return False
         return self.tag_filter is None or self.tag_filter in w.note.tag_list()
 
@@ -295,8 +305,7 @@ class Board(BoardFeatures, QWidget):
             return True
         n = w.note
         tags = " ".join("#" + t for t in n.tag_list())
-        body = "" if n.type == "section" else n.body
-        hay = f"{n.title}\n{body}\n{tags}\n{n.ocr_text}".lower()
+        hay = f"{n.title}\n{n.body}\n{tags}\n{n.ocr_text}".lower()
         return all(term in hay for term in self.search_text.split())
 
     def all_tags(self) -> list[tuple[str, int]]:
@@ -336,8 +345,7 @@ class Board(BoardFeatures, QWidget):
         return any(note_id in ids for ids in self._collapsed_hidden.values())
 
     def _apply_visibility(self, w: NoteWidget) -> None:
-        w.setVisible(self._passes_filter(w) and not self._is_collapsed_hidden(w.note.id)
-                     and w.note.id not in self._section_hidden_ids())
+        w.setVisible(self._passes_filter(w) and not self._is_collapsed_hidden(w.note.id))
         w.set_dimmed(not self._matches_search(w))
 
     def set_filter(self, ftype: str) -> None:
@@ -359,8 +367,6 @@ class Board(BoardFeatures, QWidget):
     def counts(self) -> dict[str, int]:
         c = {"all": 0, "text": 0, "img": 0, "link": 0, "file": 0}
         for w in self.notes.values():
-            if w.note.type == "section":
-                continue                 # 分區標題不算便利貼
             c["all"] += 1
             c[w.note.type] = c.get(w.note.type, 0) + 1
         return c
@@ -467,8 +473,6 @@ class Board(BoardFeatures, QWidget):
             self._drag = None
             return
         movable = {i for i in self.selection if not self.notes[i].note.pinned}
-        for i in list(movable):
-            movable |= set(self._section_hidden_of(i))   # 收合的分區：藏起來的便利貼一起移動
         if w.note.pinned or not movable:
             # 釘選的便利貼：只選取不移動，拖動時提示
             self._drag = {"widget": w, "pinned": True, "warned": False,
@@ -598,8 +602,7 @@ class Board(BoardFeatures, QWidget):
                     members.setdefault(tg.group.id, set()).add(i)
             gs = [self.groups[gid] for gid in affected
                   if gid in self.groups and not self.groups[gid].collapsed]
-            self.relayout_groups(gs, dropped=set(d["items"]), last=loose,
-                                 members={g.group.id: members.get(g.group.id, set()) for g in gs},
+            self.relayout_groups(gs, dropped=set(d["items"]), last=loose, members=members,
                                  bases=d.get("bases"))
         elif d["collapse_to"] is not None:
             self.set_selection({d["collapse_to"]})
@@ -608,26 +611,37 @@ class Board(BoardFeatures, QWidget):
         """拖曳中：來源與目標群組裡的其他便利貼即時讓出位置（只改畫面，放開時才存檔）。"""
         gids = set(d["src_groups"]) | ({target.group.id} if target is not None else set())
         gids = {gid for gid in gids | d["touched"] if gid in d["bases"] and gid in self.groups}
+        # 子群組的變化會影響上層群組：整個家族（上層群組與它的子群組）一起排
+        tops = {self.top_of(self.groups[gid]).group.id for gid in gids}
+        tops = {t for t in tops if t in d["bases"]}
         dragged = [self.notes[i] for i in d["items"] if i in self.notes]
         dragged_ids = {w.note.id for w in dragged}
         note_pos, group_rects = {}, {}
-        for gid in gids:
-            g = self.groups[gid]
-            ws = [self.notes[i] for i in d["members"].get(gid, ()) if i in self.notes]
-            if target is g:
-                ws += dragged
-            if not ws:
-                group_rects[gid] = d["bases"][gid]
+        fam_ids = set()
+        for tid in tops:
+            t = self.groups[tid]
+            fam = [t] + self.children_of(t)
+            fam_ids |= {o.group.id for o in fam}
+            mem = {o.group.id: set(d["members"].get(o.group.id, ())) for o in fam}
+            if target is not None and target.group.id in mem:
+                mem[target.group.id] |= dragged_ids
+            ws = [self.notes[i] for i in mem[tid] if i in self.notes]
+            if not ws and len(fam) == 1:
+                group_rects[tid] = d["bases"][tid]
                 continue
-            rect, pos = self._plan_group_layout(g, ws, None, dragged_ids, d["bases"][gid])
-            group_rects[gid] = rect
-            note_pos.update({i: p for i, p in pos.items() if i not in dragged_ids})
+            rect, pos = self._plan_group_layout(t, ws, None, dragged_ids, d["bases"][tid],
+                                                child_members=mem, bases=d["bases"])
+            notes, kids = self._split_plan(pos)
+            group_rects[tid] = rect
+            group_rects.update(kids)
+            note_pos.update({i: p for i, p in notes.items() if i not in dragged_ids})
         sig = (tuple(sorted((i, round(x), round(y)) for i, (x, y) in note_pos.items())),
-               tuple(sorted((gid, round(r.width()), round(r.height())) for gid, r in group_rects.items())))
+               tuple(sorted((gid, round(r.x()), round(r.y()), round(r.width()), round(r.height()))
+                            for gid, r in group_rects.items())))
         if sig == d["preview_sig"]:
             return
         d["preview_sig"] = sig
-        d["touched"] |= gids
+        d["touched"] |= gids | fam_ids
         self._finish_anim()
         self._apply_plan(note_pos, group_rects, persist=False)
         for w in dragged:
@@ -643,7 +657,10 @@ class Board(BoardFeatures, QWidget):
                 continue
             gr = g.group
             self.storage.update_group(gid, x=gr.x, y=gr.y, width=gr.width, height=gr.height)
-            for i in d["members"].get(gid, ()):
+            ids = set(d["members"].get(gid, ()))
+            if g.collapsed:
+                ids |= self._collapsed_hidden.get(gid, set())   # 收合的子群組：藏起來的便利貼跟著移動
+            for i in ids:
                 w = self.notes.get(i)
                 if w is not None:
                     items.append((i, w.note.x, w.note.y))
@@ -692,17 +709,48 @@ class Board(BoardFeatures, QWidget):
 
     # ---------------------------------------------------------------- 自動排列與防重疊
     def _plan_group_layout(self, g: GroupWidget, ws: list[NoteWidget], cols: int | None = None,
-                           dropped=(), base: QRectF | None = None) -> tuple[QRectF, dict]:
-        """同 _plan_group_layout_core；收合分區裡藏起來的便利貼不佔位置，疊在自己的分區標題上。"""
-        hmap = self._section_hidden_map()
-        hidden = {i for ids in hmap.values() for i in ids}
-        vis = [w for w in ws if w.note.id not in hidden]
-        rect, pos = self._plan_group_layout_core(g, vis, cols, dropped, base)
-        for hid, ids in hmap.items():
-            if hid in pos:
-                for i in ids:
-                    pos[i] = self._hidden_pos(pos[hid], self.notes[i])
+                           dropped=(), base: QRectF | None = None, child_members: dict | None = None,
+                           bases: dict | None = None) -> tuple[QRectF, dict]:
+        """排列群組：ws 是直接放在群組裡的便利貼；子群組先排好自己的內容，再當成一塊和便利貼一起依欄排列。
+        回傳 (群組範圍, {便利貼 id: (x, y), ("g", 子群組 id): 子群組範圍})。
+        child_members：{子群組 id: 便利貼 id}，沒給的依幾何判斷；bases：{群組 id: 排列前的範圍}。"""
+        bases = bases or {}
+        child_members = child_members or {}
+        items: list = list(ws)
+        subs = {}
+        for c in self.children_of(g):
+            cid = c.group.id
+            cbase = QRectF(bases.get(cid, c.full_rect()))
+            if c.collapsed:
+                # 收合的子群組：只佔標題列高度，藏起來的便利貼跟著平移
+                crect = cbase
+                cpos = {i: (self.notes[i].note.x, self.notes[i].note.y)
+                        for i in self._collapsed_hidden.get(cid, ()) if i in self.notes}
+                vis_h = GROUP_HEADER
+            else:
+                if cid in child_members:
+                    cws = [self.notes[i] for i in child_members[cid] if i in self.notes]
+                else:
+                    cws = self.group_members(c)
+                crect, cpos = self._plan_group_layout_core(c, cws, None, dropped, cbase)
+                vis_h = crect.height()
+            subs[cid] = (crect, cpos)
+            items.append(_Block(cid, crect, vis_h))
+        rect, pos = self._plan_group_layout_core(g, items, cols, dropped, base)
+        for cid, (crect, cpos) in subs.items():
+            x, y = pos.pop(("g", cid))
+            dx, dy = x - crect.x(), y - crect.y()
+            pos[("g", cid)] = crect.translated(dx, dy)
+            for i, (nx, ny) in cpos.items():
+                pos[i] = (nx + dx, ny + dy)
         return rect, pos
+
+    @staticmethod
+    def _split_plan(pos: dict) -> tuple[dict, dict]:
+        """把排列結果分成 ({便利貼 id: (x, y)}, {子群組 id: 範圍})。"""
+        notes = {k: v for k, v in pos.items() if not isinstance(k, tuple)}
+        groups = {k[1]: v for k, v in pos.items() if isinstance(k, tuple)}
+        return notes, groups
 
     def _plan_group_layout_core(self, g: GroupWidget, ws: list[NoteWidget], cols: int | None = None,
                                 dropped=(), base: QRectF | None = None) -> tuple[QRectF, dict]:
@@ -759,24 +807,35 @@ class Board(BoardFeatures, QWidget):
 
     def relayout_groups(self, gs: list[GroupWidget], dropped=(), cols: int | None = None,
                         last=(), members: dict | None = None, bases: dict | None = None) -> None:
-        """重新排列群組內的便利貼、群組縮放到剛好大小，再讓整個面板互不重疊。"""
+        """重新排列群組內的便利貼、群組縮放到剛好大小，再讓整個面板互不重疊。
+        子群組會改成排它的上層群組（子群組的大小會影響上層群組）。"""
         self._finish_anim()
         given = members or {}
-        members, group_rects, note_pos = {}, {}, {}
+        tops: dict[int, GroupWidget] = {}
         for g in gs:
-            if g.collapsed:
+            t = self.top_of(g)
+            tops[t.group.id] = t
+        members, group_rects, note_pos = {}, {}, {}
+        for tid, t in tops.items():
+            if t.collapsed:
                 continue
-            gid = g.group.id
-            if gid in given:
-                ws = [self.notes[i] for i in given[gid] if i in self.notes]
+            if tid in given:
+                ws = [self.notes[i] for i in given[tid] if i in self.notes]
             else:
-                ws = self.group_members(g)
-            members[gid] = {w.note.id for w in ws}
-            if ws:
-                rect, pos = self._plan_group_layout(g, ws, cols, dropped, (bases or {}).get(gid))
-                group_rects[gid] = rect
-                note_pos.update(pos)
-        self.settle(first=[("g", g.group.id) for g in gs], last=last,
+                ws = self.group_members(t)
+            members[tid] = {w.note.id for w in ws}
+            kids = self.children_of(t)
+            for c in kids:
+                cid = c.group.id
+                members[cid] = set(given[cid]) if cid in given else {w.note.id for w in self.group_members(c)}
+            if ws or kids:
+                rect, pos = self._plan_group_layout(t, ws, cols, dropped, (bases or {}).get(tid),
+                                                    child_members=members, bases=bases)
+                notes, sub = self._split_plan(pos)
+                group_rects[tid] = rect
+                group_rects.update(sub)
+                note_pos.update(notes)
+        self.settle(first=[("g", tid) for tid in tops], last=last,
                     members=members, group_rects=group_rects, note_pos=note_pos)
 
     def toggle_preview(self, ws: list[NoteWidget], hide: bool | None = None) -> None:
@@ -853,10 +912,16 @@ class Board(BoardFeatures, QWidget):
             if gid not in members:
                 members[gid] = {w.note.id for w in self.group_members(g)} - claimed
         owned = set().union(*members.values()) if members else set()
-        hmap = self._section_hidden_map()
-        sec_hidden = {i for ids in hmap.values() for i in ids}
-        free = [i for i in self.notes if i not in owned and not self._is_collapsed_hidden(i)
-                and i not in sec_hidden]
+        free = [i for i in self.notes if i not in owned and not self._is_collapsed_hidden(i)]
+        kids = {gid: [c.group.id for c in self.children_of(g)] for gid, g in self.groups.items()}
+
+        def norm(key):          # 子群組不單獨避讓：換成它的上層群組
+            if key[0] == "g" and key[1] in self.groups:
+                return ("g", self.top_of(self.groups[key[1]]).group.id)
+            return key
+
+        first = [norm(k) for k in first]
+        last = [norm(k) for k in last]
 
         def full(gid):
             return QRectF(group_rects.get(gid, self.groups[gid].full_rect()))
@@ -873,16 +938,23 @@ class Board(BoardFeatures, QWidget):
 
         def shift(key, dx, dy):
             kind, i = key
-            ids = [i] + hmap.get(i, []) if kind == "n" else list(members.get(i, ()))
-            if kind == "g":
+            if kind == "n":
+                ids = {i}
+            else:
+                ids = set(members.get(i, ()))
+                if self.groups[i].collapsed:
+                    ids |= self._collapsed_hidden.get(i, set())
                 group_rects[i] = full(i).translated(dx, dy)
+                for c in kids.get(i, ()):          # 子群組與裡面的便利貼一起移動
+                    group_rects[c] = full(c).translated(dx, dy)
+                    ids |= set(members.get(c, ())) | self._collapsed_hidden.get(c, set())
             for m in ids:
                 w = self.notes.get(m)
                 if w is not None:
                     x, y = note_pos.get(m, (w.note.x, w.note.y))
                     note_pos[m] = (x + dx, y + dy)
 
-        units = [("g", gid) for gid in self.groups] + [("n", i) for i in free]
+        units = [("g", gid) for gid, g in self.groups.items() if self.parent_of(g) is None] + [("n", i) for i in free]
         exists = set(units)
         pinned = [("n", i) for i in free if self.notes[i].note.pinned]
         pinned_set = set(pinned)
@@ -974,14 +1046,61 @@ class Board(BoardFeatures, QWidget):
         return f"群組 {n}"
 
     # ================================================================== 群組
+    # ---------------------------------------------------------------- 子群組（只有一層）
+    def parent_of(self, g: GroupWidget) -> GroupWidget | None:
+        pid = g.group.parent_id
+        p = self.groups.get(pid) if pid is not None else None
+        return p if p is not g else None
+
+    def top_of(self, g: GroupWidget) -> GroupWidget:
+        return self.parent_of(g) or g
+
+    def children_of(self, g: GroupWidget) -> list[GroupWidget]:
+        gid = g.group.id
+        if g.group.parent_id is not None and g.group.parent_id in self.groups:
+            return []                      # 子群組底下不再有子群組
+        return sorted((c for c in self.groups.values() if c.group.parent_id == gid and c is not g),
+                      key=lambda c: (c.group.x, c.group.y, c.group.id))
+
+    def _group_hidden(self, g: GroupWidget) -> bool:
+        """上層群組收合時，子群組整個藏起來。"""
+        p = self.parent_of(g)
+        return p is not None and p.collapsed
+
+    def _sync_group_visibility(self) -> None:
+        for g in self.groups.values():
+            g.setVisible(not self._group_hidden(g))
+
+    def all_members(self, g: GroupWidget) -> list[NoteWidget]:
+        """群組裡全部的便利貼（含子群組裡的、收合藏起來的）。"""
+        ids = {w.note.id for w in self.group_members(g)}
+        if g.collapsed:
+            ids |= self._collapsed_hidden.get(g.group.id, set())
+        for c in self.children_of(g):
+            ids |= {w.note.id for w in self.group_members(c)} | self._collapsed_hidden.get(c.group.id, set())
+        return [self.notes[i] for i in ids if i in self.notes]
+
+    # ================================================================== 群組
     def _group_at(self, point: QPointF) -> GroupWidget | None:
-        hits = [g for g in self.groups.values() if g.logical_rect().contains(point)]
-        return max(hits, key=lambda g: (g.group.z, g.group.id)) if hits else None
+        """點所在的群組；子群組優先於上層群組。"""
+        hits = [g for g in self.groups.values() if g.logical_rect().contains(point) and not self._group_hidden(g)]
+        return max(hits, key=lambda g: (self.parent_of(g) is not None, g.group.z, g.group.id)) if hits else None
+
+    def _owner_full(self, point: QPointF) -> GroupWidget | None:
+        """依展開時的完整範圍判斷點屬於哪個群組（收合時用）。"""
+        hits = [g for g in self.groups.values() if g.full_rect().contains(point)]
+        return max(hits, key=lambda g: (self.parent_of(g) is not None, g.group.z, g.group.id)) if hits else None
 
     def group_members(self, g: GroupWidget) -> list[NoteWidget]:
-        """中心點落在群組內、且最上層群組就是它的便利貼（收合時為隱藏中的便利貼）。"""
+        """直接放在群組裡（不在子群組裡）的便利貼：中心點落在群組內、且最上層群組就是它。
+        收合時為隱藏中的便利貼（上層群組收合時扣掉子群組範圍內的）。"""
         if g.collapsed:
-            return [self.notes[i] for i in self._collapsed_hidden.get(g.group.id, ()) if i in self.notes]
+            ids = self._collapsed_hidden.get(g.group.id, ())
+            kids = [c.full_rect() for c in self.children_of(g)]
+            return [self.notes[i] for i in ids if i in self.notes
+                    and not any(k.contains(self.notes[i].logical_rect().center()) for k in kids)]
+        if self._group_hidden(g):
+            return []
         return [w for w in self.notes.values()
                 if not self._is_collapsed_hidden(w.note.id)
                 and self._group_at(w.logical_rect().center()) is g]
@@ -989,36 +1108,72 @@ class Board(BoardFeatures, QWidget):
     def refresh_group_counts(self) -> None:
         counts = {gid: 0 for gid in self.groups}
         for w in self.notes.values():
-            if self._is_collapsed_hidden(w.note.id) or w.note.type == "section":
+            if self._is_collapsed_hidden(w.note.id):
                 continue
             g = self._group_at(w.logical_rect().center())
             if g is not None:
                 counts[g.group.id] += 1
         for gid, ids in self._collapsed_hidden.items():
             if gid in counts:
-                counts[gid] = len([i for i in ids if i in self.notes and self.notes[i].note.type != "section"])
+                counts[gid] = len([i for i in ids if i in self.notes])
         for gid, g in self.groups.items():
             g.set_count(counts[gid])
 
     # ---------------------------------------------------------------- 收合
+    def _hide_all_collapsed(self) -> None:
+        """載入或復原後：先處理收合的子群組，再處理收合的上層群組。"""
+        self._collapsed_hidden.clear()
+        for g in sorted(self.groups.values(), key=lambda g: self.parent_of(g) is None):
+            if g.collapsed:
+                self._hide_collapsed_members(g)
+        self._sync_group_visibility()
+
+    def _forget_hidden(self, ids) -> None:
+        """便利貼離開佈告欄（移走、封存、刪除）：從收合群組的記錄裡拿掉。"""
+        ids = set(ids)
+        for gid, hidden in self._collapsed_hidden.items():
+            if hidden & ids:
+                hidden -= ids
+                self._save_hidden(gid)
+
+    def _save_hidden(self, gid: int) -> None:
+        """收合群組藏起來的便利貼記在資料檔裡（展開前其他便利貼可能移進它原本的範圍，不能只靠位置判斷）。"""
+        g = self.groups.get(gid)
+        ids = ",".join(str(i) for i in sorted(self._collapsed_hidden.get(gid, ()))) if g and g.collapsed else ""
+        if g is not None:
+            g.group.hidden_ids = ids
+        self.storage.update_group(gid, hidden_ids=ids)
+
     def _hide_collapsed_members(self, g: GroupWidget) -> None:
-        """依完整範圍找出成員並隱藏（載入或復原時使用）。"""
-        full = g.full_rect()
+        """找出收合群組的成員並隱藏（載入或復原時使用）：優先用資料檔記下的；
+        舊資料沒有記錄時依完整範圍判斷。上層群組收合時也包含子群組裡的便利貼。"""
+        stored = [int(x) for x in (g.group.hidden_ids or "").split(",") if x.strip().isdigit()]
         ids = set()
-        for w in self.notes.values():
-            c = w.logical_rect().center()
-            if not full.contains(c) or self._is_collapsed_hidden(w.note.id):
-                continue
-            tops = [o for o in self.groups.values() if o.full_rect().contains(c)]
-            if max(tops, key=lambda o: (o.group.z, o.group.id)) is g:
-                ids.add(w.note.id)
+        for c in self.children_of(g):
+            ids |= self._collapsed_hidden.get(c.group.id, set())
+        if stored:
+            ids |= {i for i in stored if i in self.notes}
+        else:
+            full = g.full_rect()
+            for w in self.notes.values():
+                c = w.logical_rect().center()
+                if not full.contains(c) or self._is_collapsed_hidden(w.note.id):
+                    continue
+                o = self._owner_full(c)
+                if o is g or (o is not None and self.parent_of(o) is g):
+                    ids.add(w.note.id)
         self._collapsed_hidden[g.group.id] = ids
+        if not stored:
+            self._save_hidden(g.group.id)
         for i in ids:
             self.notes[i].hide()
         self.set_selection(self.selection - ids)
 
     def _release_collapsed(self, gid: int) -> None:
         """把因收合而隱藏的便利貼重新顯示。"""
+        if gid in self.groups and self.groups[gid].group.hidden_ids:
+            self.groups[gid].group.hidden_ids = ""
+            self.storage.update_group(gid, hidden_ids="")
         for i in self._collapsed_hidden.pop(gid, set()):
             w = self.notes.get(i)
             if w is not None:
@@ -1033,38 +1188,67 @@ class Board(BoardFeatures, QWidget):
     def collapse_group(self, g: GroupWidget) -> None:
         if g.collapsed:
             return
-        members = self.group_members(g)
+        self._finish_anim()
+        members = self.all_members(g)          # 上層群組收合時，子群組裡的也一起藏
         g.group.collapsed = 1
         self.storage.update_group(g.group.id, collapsed=1)
         ids = {w.note.id for w in members}
         self._collapsed_hidden[g.group.id] = ids
+        self._save_hidden(g.group.id)
         for w in members:
             w.hide()
         self.set_selection(self.selection - ids)
+        self._sync_group_visibility()
         g.apply_geometry()
         g.update()
+        parent = self.parent_of(g)
+        if parent is not None and not parent.collapsed:
+            self.relayout_groups([parent])     # 子群組變矮：上層群組重新排
         self.refresh_group_counts()
         self.update_extent()
 
     def expand_group(self, g: GroupWidget) -> None:
         if not g.collapsed:
             return
+        self._finish_anim()
+        gid = g.group.id
+        hidden = set(self._collapsed_hidden.get(gid, ()))
+        parent = self.parent_of(g)
+        kids = self.children_of(g)
+        # 展開前先決定成員：收合期間別的便利貼可能已經移進這個群組原本的範圍，不能展開後才用位置判斷
+        members = {}
+        if parent is not None:
+            for o in [parent] + self.children_of(parent):
+                if o is not g:
+                    members[o.group.id] = {w.note.id for w in self.group_members(o)}
+        for c in kids:
+            cid = c.group.id
+            if c.collapsed:
+                members[cid] = set(self._collapsed_hidden.get(cid, ()))
+            else:
+                r = c.full_rect()
+                members[cid] = {i for i in hidden if i in self.notes
+                                and r.contains(self.notes[i].logical_rect().center())}
+        members[gid] = hidden - set().union(*(members[c.group.id] for c in kids)) if kids else hidden
         g.group.collapsed = 0
-        self.storage.update_group(g.group.id, collapsed=0)
+        self.storage.update_group(gid, collapsed=0)
         g.apply_geometry()
-        self._release_collapsed(g.group.id)
+        self._release_collapsed(gid)
+        self._sync_group_visibility()
         self._restack()
         g.update()
-        self.settle(first=[("g", g.group.id)])
+        if parent is not None or kids:
+            self.relayout_groups([g], members=members)   # 子群組大小改變／有子群組：整個群組重新排
+        else:
+            self.settle(first=[("g", gid)], members=members)
 
     def _add_to_collapsed(self, g: GroupWidget, ws: list[NoteWidget]) -> None:
         """便利貼拖到收合群組的標題列上：放進群組並隱藏。"""
         all_ids = {w.note.id for w in ws}
-        sec_hidden = self._section_hidden_ids()
-        ws = [w for w in ws if w.note.id not in sec_hidden]
         full = g.full_rect()
-        bottom = max((self.notes[i].logical_rect().bottom()
-                      for i in self._collapsed_hidden.get(g.group.id, ()) if i in self.notes),
+        bottom = max([self.notes[i].logical_rect().bottom()
+                      for i in self._collapsed_hidden.get(g.group.id, ()) if i in self.notes]
+                     + [c.full_rect().bottom() for c in self.children_of(g)],
                      default=full.top() + GROUP_HEADER - ARRANGE_GAP)
         x = full.left() + GROUP_PAD
         y = bottom + ARRANGE_GAP
@@ -1076,10 +1260,10 @@ class Board(BoardFeatures, QWidget):
         g.group.height = max(g.group.height, y - full.top() - ARRANGE_GAP + GROUP_PAD)
         g.group.width = max(g.group.width, max(w.note.width for w in ws) + 2 * GROUP_PAD)
         self.storage.update_group(g.group.id, height=g.group.height, width=g.group.width)
-        self._snap_section_hidden()
         self.storage.update_positions([(i, self.notes[i].note.x, self.notes[i].note.y) for i in all_ids])
         ids = all_ids
         self._collapsed_hidden.setdefault(g.group.id, set()).update(ids)
+        self._save_hidden(g.group.id)
         for w in ws:
             w.hide()
         self.set_selection(self.selection - ids)
@@ -1093,23 +1277,48 @@ class Board(BoardFeatures, QWidget):
         self.setFocus(Qt.FocusReason.MouseFocusReason)
         self.set_selection(set())
         self.select_group(g.group.id)
-        members = self.group_members(g) if area == "header" else []
+        header = area == "header"
+        members = self.all_members(g) if header else []
+        kids = self.children_of(g) if header else []
         self._gdrag = {
             "widget": g,
-            "mode": "move" if area == "header" else "resize",
+            "mode": "move" if header else "resize",
             "start": QPointF(self.mapFromGlobal(e.globalPosition())),
             "rect": (g.group.x, g.group.y, g.group.width, g.group.height),
             "items": {w.note.id: (w.note.x, w.note.y) for w in members},
+            "kids": {c.group.id: (c.group.x, c.group.y) for c in kids},
             "moved": False,
             "all_members": {gid: {w.note.id for w in self.group_members(o)}
-                            for gid, o in self.groups.items()} if area == "header" else {},
+                            for gid, o in self.groups.items()} if header else {},
             "swap": None,
-            "snapshot": self._snapshot() if area == "header" else None,
+            "nest": None,
+            "inside_parent": True,
+            "snapshot": self._snapshot() if header else None,
         }
-        if area == "header":     # 拖曳中的群組框顯示在其他群組上方
+        if header:     # 拖曳中的群組框（與它的子群組）顯示在其他群組上方
+            fam = {g} | set(kids)
             for o in self.groups.values():
-                if o is not g:
+                if o not in fam:
                     o.lower()
+
+    def _group_drop_target(self, g: GroupWidget, p: QPointF):
+        """拖曳群組到 p：回傳 (交換位置的群組, 要放進去成為子群組的群組)。"""
+        fam = {g.group.id} | {c.group.id for c in self.children_of(g)}
+        hits = [o for o in self.groups.values()
+                if o.group.id not in fam and not self._group_hidden(o) and o.logical_rect().contains(p)]
+        if not hits:
+            return None, None
+        o = max(hits, key=lambda o: (self.parent_of(o) is not None, o.group.z, o.group.id))
+        t = self.top_of(o)
+        parent = self.parent_of(g)
+        if t is parent:
+            return None, None                  # 在自己的上層群組裡移動：調整位置
+        on_header = o is t and p.y() <= t.group.y + GROUP_HEADER
+        if parent is None and on_header:
+            return t, None                     # 拖到另一個群組的標題列：交換位置
+        if self.children_of(g) or t.collapsed:
+            return None, None                  # 只有一層：有子群組的群組不能再放進別的群組
+        return None, t
 
     def group_drag_move(self, g: GroupWidget, e) -> None:
         d = self._gdrag
@@ -1121,7 +1330,7 @@ class Board(BoardFeatures, QWidget):
             return
         d["moved"] = True
         if d["mode"] == "move":
-            g.set_lifted(True, d["items"])      # 整組微微傾斜，和拖曳便利貼一致
+            g.set_lifted(True, d["items"], d["kids"])      # 整組微微傾斜，和拖曳便利貼一致
         dx = delta.x() / self.zoom
         dy = delta.y() / self.zoom
         x0, y0, w0, h0 = d["rect"]
@@ -1130,26 +1339,41 @@ class Board(BoardFeatures, QWidget):
             g.group.height = max(GROUP_MIN_H, h0 + dy)
             g.apply_geometry()
         else:
-            dx = max(dx, -min([x0] + [x for x, _ in d["items"].values()]))
-            dy = max(dy, -min([y0] + [y for _, y in d["items"].values()]))
+            dx = max(dx, -min([x0] + [x for x, _ in d["items"].values()] + [x for x, _ in d["kids"].values()]))
+            dy = max(dy, -min([y0] + [y for _, y in d["items"].values()] + [y for _, y in d["kids"].values()]))
             g.group.x, g.group.y = x0 + dx, y0 + dy
             g.apply_geometry()
+            for cid, (cx, cy) in d["kids"].items():
+                c = self.groups.get(cid)
+                if c is not None:
+                    c.group.x, c.group.y = cx + dx, cy + dy
+                    c.apply_geometry()
             for i, (nx, ny) in d["items"].items():
                 nw = self.notes.get(i)
                 if nw is not None:
                     nw.note.x, nw.note.y = nx + dx, ny + dy
                     nw.apply_position()
             p = self.to_logical(cur)
-            hits = [o for o in self.groups.values() if o is not g and o.logical_rect().contains(p)]
-            swap = max(hits, key=lambda o: (o.group.z, o.group.id)) if hits else None
-            if swap is not d["swap"]:
-                if d["swap"] is not None:
-                    d["swap"].set_highlight(False)
-                if swap is not None:
-                    swap.set_highlight(True)
-                d["swap"] = swap
-            self._show_merge_hint(cur if swap is not None else None,
-                                  text=f"放開以和「{swap.group.name}」交換位置" if swap is not None else None)
+            parent = self.parent_of(g)
+            d["inside_parent"] = parent is not None and parent.logical_rect().contains(p)
+            swap, nest = self._group_drop_target(g, p)
+            lit = swap or nest
+            old = d["swap"] or d["nest"]
+            if lit is not old:
+                if old is not None:
+                    old.set_highlight(False)
+                if lit is not None:
+                    lit.set_highlight(True)
+            d["swap"], d["nest"] = swap, nest
+            if swap is not None:
+                hint = f"放開以和「{swap.group.name}」交換位置"
+            elif nest is not None:
+                hint = f"放開以放進「{nest.group.name}」成為子群組"
+            elif parent is not None and not d["inside_parent"]:
+                hint = f"放開以移出「{parent.group.name}」"
+            else:
+                hint = None
+            self._show_merge_hint(cur if hint else None, text=hint)
         self.update_extent(grow_only=True)
         self.edge_scroll(e.globalPosition(),
                          lambda gp, d=d: self._gdrag is d and self.group_drag_move(g, _PosEvent(gp, self)) is None)
@@ -1159,8 +1383,10 @@ class Board(BoardFeatures, QWidget):
         g.set_lifted(False)
         d, self._gdrag = self._gdrag, None
         self._lower_groups()
-        if d and d.get("swap") is not None:
-            d["swap"].set_highlight(False)
+        if d:
+            for o in (d.get("swap"), d.get("nest")):
+                if o is not None:
+                    o.set_highlight(False)
             self._show_merge_hint(None)
         if not d or not d["moved"]:
             return
@@ -1169,25 +1395,62 @@ class Board(BoardFeatures, QWidget):
             return
         gr = g.group
         self.storage.update_group(gr.id, x=gr.x, y=gr.y, width=gr.width, height=gr.height)
+        for cid in d.get("kids", ()):
+            c = self.groups.get(cid)
+            if c is not None:
+                self.storage.update_group(cid, x=c.group.x, y=c.group.y)
         if d["items"]:
             self.storage.update_positions(
                 [(i, self.notes[i].note.x, self.notes[i].note.y) for i in d["items"] if i in self.notes])
-        if d["mode"] == "resize" and not g.collapsed:
-            self.relayout_groups([g])          # 依新的寬度重新分欄
+        if d["mode"] == "resize":
+            if not g.collapsed:
+                self.relayout_groups([g])          # 依新的寬度重新分欄
+            return
+        members = {k: set(v) for k, v in d["all_members"].items()}
+        parent = self.parent_of(g)
+        nest = d.get("nest")
+        if nest is not None and nest.group.id in self.groups:
+            self._set_parent(g, nest, members, d["snapshot"],
+                             f"已把「{gr.name or '群組'}」放進「{nest.group.name or '群組'}」")
+        elif parent is not None and not d["inside_parent"]:
+            self._set_parent(g, None, members, d["snapshot"],
+                             f"已把「{gr.name or '群組'}」移出「{parent.group.name or '群組'}」")
+        elif parent is not None:
+            # 在上層群組裡移動：依放開的位置重新排
+            self.relayout_groups([parent], dropped={("g", gr.id)}, members=members)
         else:
-            self.settle(last=[("g", gr.id)], members={gr.id: set(d["items"])})
+            self.settle(last=[("g", gr.id)], members=members)
+
+    def _set_parent(self, g: GroupWidget, parent: GroupWidget | None, members: dict, snapshot: dict | None,
+                    text: str) -> None:
+        """把群組放進 parent 成為子群組（parent 為 None：移出成為一般群組），重新排列並可復原。"""
+        old = self.parent_of(g)
+        gid = g.group.id
+        if snapshot is None:
+            snapshot = self._snapshot()
+        g.group.parent_id = parent.group.id if parent is not None else None
+        self.storage.update_group(gid, parent_id=g.group.parent_id)
+        self._lower_groups()
+        gs = [o for o in (parent, old) if o is not None and not o.collapsed]
+        if gs:
+            self.relayout_groups(gs, dropped={("g", gid)}, members=members,
+                                 last=[("g", gid)] if parent is None else ())
+        else:
+            self.settle(last=[("g", gid)], members=members)
+        self._undo.append({"kind": "arrange", "snapshot": snapshot, "created": [],
+                           "text": "已復原群組的位置"})
+        self.refresh_group_counts()
+        self.undoable.emit(text)
 
     def _swap_groups(self, g: GroupWidget, other: GroupWidget, d: dict) -> None:
-        """拖曳中的群組 g 與 other 交換位置（各自的便利貼一起移動）。"""
+        """拖曳中的群組 g 與 other 交換位置（各自的便利貼與子群組一起移動）。"""
         x0, y0 = d["rect"][0], d["rect"][1]            # g 拖曳前的位置
         gr = g.group
         self.storage.update_group(gr.id, x=gr.x, y=gr.y)
         self.storage.update_positions([(i, self.notes[i].note.x, self.notes[i].note.y)
                                        for i in d["items"] if i in self.notes])
         members = {gid: set(ids) for gid, ids in d["all_members"].items()}
-        members[g.group.id] = set(d["items"])
         gid, oid = g.group.id, other.group.id
-        members[oid] = members.get(oid, set()) - members[gid]
         note_pos = {}
         group_rects = {}
 
@@ -1195,14 +1458,17 @@ class Board(BoardFeatures, QWidget):
             r = gw.full_rect()
             dx, dy = nx - r.x(), ny - r.y()
             group_rects[gw.group.id] = r.translated(dx, dy)
+            for c in self.children_of(gw):
+                group_rects[c.group.id] = c.full_rect().translated(dx, dy)
             for i in ids:
                 w = self.notes.get(i)
                 if w is not None:
                     note_pos[i] = (w.note.x + dx, w.note.y + dy)
 
         tx, ty = other.group.x, other.group.y
-        move(g, members[gid], tx, ty)
-        move(other, members[oid], x0, y0)
+        mine = set(d["items"])
+        move(g, mine, tx, ty)
+        move(other, {w.note.id for w in self.all_members(other)} - mine, x0, y0)
         self.settle(first=[("g", gid), ("g", oid)], members=members,
                     group_rects=group_rects, note_pos=note_pos)
         if d.get("snapshot"):
@@ -1211,9 +1477,16 @@ class Board(BoardFeatures, QWidget):
         self.undoable.emit(f"已交換「{g.group.name}」與「{other.group.name}」的位置")
 
     def new_group(self) -> None:
-        """有選取便利貼時，建立剛好框住它們的群組；否則在畫面中央建立空群組。"""
+        """有選取便利貼時，建立剛好框住它們的群組（都在同一個群組裡時建立子群組）；否則在畫面中央建立空群組。"""
         sel = [self.notes[i] for i in self.selection if i in self.notes]
         if sel:
+            owners = {self._group_at(w.logical_rect().center()) for w in sel}
+            if len(owners) == 1 and (t := next(iter(owners))) is not None:
+                if self.parent_of(t) is not None:
+                    self.message.emit("子群組裡不能再建立子群組")
+                    return
+                self.new_subgroup(t, sel)
+                return
             rects = [w.logical_rect() for w in sel]
             left = min(r.left() for r in rects) - GROUP_PAD
             top = min(r.top() for r in rects) - GROUP_HEADER - GROUP_PAD / 2
@@ -1231,7 +1504,6 @@ class Board(BoardFeatures, QWidget):
         else:
             c = self.view.visible_logical_center()
             rect = (max(0.0, c.x() - 260), max(0.0, c.y() - 180), 520.0, 360.0)
-        n = len(self.groups) + 1
         dlg = GroupEditor(self.window(), self._next_group_name(), "yellow", new=True)
         if dlg.exec() != QDialog.DialogCode.Accepted:
             return
@@ -1240,6 +1512,72 @@ class Board(BoardFeatures, QWidget):
         self.select_group(g.group.id)
         self._undo.append({"kind": "create_group", "groups": [g.group.id]})
         self.settle(first=[("g", g.group.id)])
+
+    def new_subgroup(self, t: GroupWidget, ws: list[NoteWidget] | None = None,
+                     pos: QPointF | None = None) -> GroupWidget | None:
+        """在群組 t 裡建立子群組：ws 是要放進去的便利貼（都直接在 t 裡）；沒有時放在 pos 附近的空子群組。"""
+        if self.parent_of(t) is not None:
+            self.message.emit("子群組裡不能再建立子群組")
+            return None
+        dlg = GroupEditor(self.window(), self._next_group_name(), t.group.color, new=True)
+        if dlg.exec() != QDialog.DialogCode.Accepted:
+            return None
+        name, color = dlg.result_values()
+        self.expand_group(t)
+        self._finish_anim()
+        snapshot = self._snapshot()
+        members = {o.group.id: {w.note.id for w in self.group_members(o)} for o in [t] + self.children_of(t)}
+        ws = [w for w in (ws or []) if w.note.id in members[t.group.id]]
+        if ws:
+            rects = [w.logical_rect() for w in ws]
+            left = min(r.left() for r in rects) - GROUP_PAD
+            top = min(r.top() for r in rects) - GROUP_HEADER - GROUP_PAD / 2
+            width = max(r.right() for r in rects) + GROUP_PAD - left
+            height = max(r.bottom() for r in rects) + GROUP_PAD - top
+            dropped = ()
+        else:
+            p = pos if pos is not None else t.full_rect().center()
+            width, height = GROUP_MIN_W, GROUP_MIN_H
+            left, top = p.x() - width / 2, p.y() - GROUP_HEADER / 2
+            dropped = None
+        group = self.storage.add_group(name=name, color=color, x=max(0.0, left), y=max(0.0, top),
+                                       width=max(GROUP_MIN_W, width), height=max(GROUP_MIN_H, height),
+                                       parent_id=t.group.id)
+        c = self._make_group(group)
+        self._lower_groups()
+        ids = {w.note.id for w in ws}
+        members[t.group.id] -= ids
+        members[group.id] = ids
+        self.relayout_groups([t], dropped={("g", group.id)} if dropped is None else (), members=members)
+        self._undo.append({"kind": "arrange", "snapshot": snapshot, "created": [group.id],
+                           "text": "已復原：移除新增的子群組"})
+        self.set_selection(set())
+        self.select_group(group.id)
+        self.undoable.emit(f"已在「{t.group.name or '群組'}」裡建立子群組「{name}」")
+        return c
+
+    def move_out_of_parent(self, g: GroupWidget) -> None:
+        """子群組移出上層群組，放在上層群組右邊成為一般群組。"""
+        parent = self.parent_of(g)
+        if parent is None:
+            return
+        self._finish_anim()
+        members = {gid: {w.note.id for w in self.group_members(o)} for gid, o in self.groups.items()}
+        snapshot = self._snapshot()
+        mine = set(members.get(g.group.id, set())) | self._collapsed_hidden.get(g.group.id, set())
+        dx = parent.group.x + parent.group.width + ARRANGE_GAP * 2 - g.group.x
+        g.group.x += dx
+        g.apply_geometry()
+        for i in mine:
+            w = self.notes.get(i)
+            if w is not None:
+                w.note.x += dx
+                w.apply_position()
+        self.storage.update_group(g.group.id, x=g.group.x)
+        self.storage.update_positions([(i, self.notes[i].note.x, self.notes[i].note.y) for i in mine
+                                       if i in self.notes])
+        self._set_parent(g, None, members, snapshot,
+                         f"已把「{g.group.name or '群組'}」移出「{parent.group.name or '群組'}」")
 
     def _create_group(self, name, color, x, y, w, h, kind="custom") -> GroupWidget:
         group = self.storage.add_group(name=name, color=color, x=x, y=y, width=w, height=h, kind=kind)
@@ -1265,18 +1603,40 @@ class Board(BoardFeatures, QWidget):
         g.update()
 
     def remove_group(self, g: GroupWidget, with_notes: bool = False) -> None:
-        note_ids = [w.note.id for w in self.group_members(g)] if with_notes else []
+        """刪除群組。with_notes：連同裡面的便利貼與子群組；否則便利貼留在原處，子群組變成一般群組。"""
+        self._finish_anim()
+        snapshot = self._snapshot()
+        kids = self.children_of(g)
+        parent = self.parent_of(g)
+        note_ids = [w.note.id for w in self.all_members(g)] if with_notes else []
         gid = g.group.id
-        self._release_collapsed(gid)
-        self.storage.set_group_deleted([gid], True)
-        self.groups.pop(gid, None)
-        g.hide()
-        g.deleteLater()
-        if self.selected_group == gid:
+        gids = [gid] + ([c.group.id for c in kids] if with_notes else [])
+        reparent = {}
+        if not with_notes:
+            for c in kids:
+                reparent[c.group.id] = gid
+                c.group.parent_id = None
+                self.storage.update_group(c.group.id, parent_id=None)
+        for i in gids:
+            self._release_collapsed(i)
+        self.storage.set_group_deleted(gids, True)
+        for i in gids:
+            w = self.groups.pop(i, None)
+            if w is not None:
+                w.hide()
+                w.deleteLater()
+        if self.selected_group in gids:
             self.selected_group = None
         if note_ids:
             self._remove_note_widgets(note_ids)
-        self._undo.append({"kind": "delete", "notes": note_ids, "groups": [gid]})
+        self._sync_group_visibility()
+        self._lower_groups()
+        self._undo.append({"kind": "delete", "notes": note_ids, "groups": gids, "reparent": reparent,
+                           "snapshot": snapshot})
+        if parent is not None and not parent.collapsed:
+            self.relayout_groups([parent])
+        elif kids and not with_notes:
+            self.settle(first=[("g", c.group.id) for c in kids])
         self.refresh_group_counts()
         self.update_extent()
         self._emit_counts()
@@ -1290,7 +1650,32 @@ class Board(BoardFeatures, QWidget):
             "notes": {i: (w.note.x, w.note.y) for i, w in self.notes.items()},
             "group_rects": {i: (g.group.x, g.group.y, g.group.width, g.group.height)
                             for i, g in self.groups.items()},
+            "parents": {i: g.group.parent_id for i, g in self.groups.items()},
         }
+
+    def _restore_snapshot(self, snap: dict) -> None:
+        """回到快照時的群組範圍、上下層關係與便利貼位置。"""
+        for gid, pid in snap.get("parents", {}).items():
+            g = self.groups.get(gid)
+            if g is not None and g.group.parent_id != pid:
+                g.group.parent_id = pid
+                self.storage.update_group(gid, parent_id=pid)
+        for gid, (x, y, w_, h_) in snap["group_rects"].items():
+            g = self.groups.get(gid)
+            if g is not None:
+                g.group.x, g.group.y, g.group.width, g.group.height = x, y, w_, h_
+                g.apply_geometry()
+                self.storage.update_group(gid, x=x, y=y, width=w_, height=h_)
+        items = []
+        for i, (x, y) in snap["notes"].items():
+            w = self.notes.get(i)
+            if w is not None:
+                w.note.x, w.note.y = x, y
+                w.apply_geometry()
+                items.append((i, x, y))
+        self.storage.update_positions(items)
+        self._sync_group_visibility()
+        self._lower_groups()
 
     @staticmethod
     def _masonry(ws: list[NoteWidget], cols: int, col_w: float, gap: float):
@@ -1304,8 +1689,6 @@ class Board(BoardFeatures, QWidget):
 
     def _layout_into(self, g: GroupWidget, ws: list[NoteWidget], cols: int) -> None:
         """把便利貼以瀑布流排進群組，並調整群組大小。"""
-        hidden = self._section_hidden_ids()
-        ws = [w for w in ws if w.note.id not in hidden]
         col_w = max((w.note.width for w in ws), default=240.0)
         pos, height = self._masonry(ws, cols, col_w, ARRANGE_GAP)
         gr = g.group
@@ -1317,7 +1700,6 @@ class Board(BoardFeatures, QWidget):
             w.note.x = gr.x + GROUP_PAD + px
             w.note.y = gr.y + GROUP_HEADER + GROUP_PAD / 2 + py
             w.apply_geometry()
-        self._snap_section_hidden()
 
     def _commit_layout(self, snapshot: dict, created: list[int], text: str) -> None:
         self.storage.update_positions([(i, w.note.x, w.note.y) for i, w in self.notes.items()])
@@ -1333,20 +1715,25 @@ class Board(BoardFeatures, QWidget):
     def arrange_group(self, g: GroupWidget) -> None:
         self.expand_group(g)
         ws = sorted(self.group_members(g), key=lambda w: (w.note.y, w.note.x))
+        if self.children_of(g):
+            # 有子群組：維持便利貼與子群組各欄的順序，只把位置對齊整理
+            snapshot = self._snapshot()
+            self.relayout_groups([g])
+            self._finish_anim()
+            self._commit_layout(snapshot, [], f"已整理群組「{g.group.name}」")
+            return
         if not ws:
             self.message.emit("這個群組裡沒有便利貼")
-            return
-        if any(w.note.type == "section" for w in ws):
-            # 有分區標題：維持各欄與分區的順序，只把位置對齊整理
-            self.relayout_groups([g])
-            self.message.emit(f"已整理群組「{g.group.name}」（保留分區）")
             return
         snapshot = self._snapshot()
         col_w = max(w.note.width for w in ws)
         cols = max(1, int((g.group.width - 2 * GROUP_PAD + ARRANGE_GAP) // (col_w + ARRANGE_GAP)))
         self._layout_into(g, ws, min(cols, len(ws)))
         self._commit_layout(snapshot, [], f"已整理群組「{g.group.name}」")
-        self.settle(first=[("g", g.group.id)])
+        if self.parent_of(g) is not None:
+            self.relayout_groups([g])          # 子群組大小改變：上層群組重新排
+        else:
+            self.settle(first=[("g", g.group.id)])
 
     # ================================================================== 佈告欄本身的滑鼠事件
     def mousePressEvent(self, e):  # noqa: N802
@@ -1803,12 +2190,10 @@ class Board(BoardFeatures, QWidget):
         if w.isHidden():
             self.set_filter("all")
             self.set_tag_filter(None)
-            for gid, ids in list(self._collapsed_hidden.items()):
-                if w.note.id in ids and gid in self.groups:
-                    self.toggle_group(self.groups[gid])
-            for hid, ids in self._section_hidden_map().items():
-                if w.note.id in ids:
-                    self.expand_section(self.notes[hid])
+            gs = [self.groups[gid] for gid, ids in list(self._collapsed_hidden.items())
+                  if w.note.id in ids and gid in self.groups]
+            for g in sorted(gs, key=lambda g: self.parent_of(g) is not None):   # 先展開上層群組
+                self.expand_group(g)
         self.set_selection({w.note.id})
         self.view.ensure_note_visible(w)
 
@@ -1966,9 +2351,6 @@ class Board(BoardFeatures, QWidget):
 
     # ================================================================== 編輯
     def edit_note(self, w: NoteWidget) -> None:
-        if w.note.type == "section":
-            self.rename_section(w)
-            return
         dlg = NoteEditor(self.window(), self.storage, w.note.type, w.note, known_tags=self._known_tags())
         if dlg.exec() != QDialog.DialogCode.Accepted:
             return
@@ -2080,8 +2462,6 @@ class Board(BoardFeatures, QWidget):
             mime.setUrls([QUrl.fromLocalFile(n.body)])   # 可在檔案總管貼上（複製檔案）
             mime.setText(n.body)                         # 或在文字欄位貼上路徑
             cb.setMimeData(mime)
-        elif n.type == "section":
-            cb.setText(n.title)
         else:
             cb.setText("\n".join(t for t in (n.title, n.body) if t))
         self.message.emit("已複製到剪貼簿")
@@ -2152,7 +2532,6 @@ class Board(BoardFeatures, QWidget):
         ids = [i for i in ids if i in self.notes]
         if not ids:
             return
-        self._open_sections_for(ids)
         self._remove_note_widgets(ids)
         self._undo.append({"kind": "delete", "notes": ids, "groups": []})
         self.refresh_group_counts()
@@ -2161,10 +2540,17 @@ class Board(BoardFeatures, QWidget):
         self.undoable.emit(f"已刪除 {len(ids)} 張便利貼")
 
     def undo(self) -> bool:
-        done = self._undo_once()
-        if done:
-            self._apply_sections()
-        return done
+        return self._undo_once()
+
+    def _drop_groups(self, gids) -> None:
+        for gid in gids:
+            self._release_collapsed(gid)
+            g = self.groups.pop(gid, None)
+            self.storage.set_group_deleted([gid], True)
+            if g is not None:
+                g.hide()
+                g.deleteLater()
+        self._sync_group_visibility()
 
     def _undo_once(self) -> bool:
         if not self._undo:
@@ -2179,6 +2565,11 @@ class Board(BoardFeatures, QWidget):
                 group = self.storage.get_group(gid)
                 if group is not None and gid not in self.groups:
                     self._make_group(group)
+            for cid, pid in entry.get("reparent", {}).items():
+                c = self.groups.get(cid)
+                if c is not None:
+                    c.group.parent_id = pid
+                    self.storage.update_group(cid, parent_id=pid)
             ids = entry.get("notes", [])
             self.storage.restore(ids)
             restored = []
@@ -2188,10 +2579,10 @@ class Board(BoardFeatures, QWidget):
                     self._make_widget(note)
                     restored.append(i)
             self._restack()
-            for gid in gids:
-                g = self.groups.get(gid)
-                if g is not None and g.collapsed:
-                    self._hide_collapsed_members(g)
+            if entry.get("snapshot"):
+                self._restore_snapshot(entry["snapshot"])
+            if gids:
+                self._hide_all_collapsed()
             self.set_selection({i for i in restored if not self.notes[i].isHidden()})
             parts = []
             if gids:
@@ -2200,13 +2591,7 @@ class Board(BoardFeatures, QWidget):
                 parts.append(f"{len(restored)} 張便利貼")
             self.message.emit("已復原 " + "、".join(parts) if parts else "已復原")
         elif kind == "create_group":
-            for gid in entry["groups"]:
-                self._release_collapsed(gid)
-                g = self.groups.pop(gid, None)
-                self.storage.set_group_deleted([gid], True)
-                if g is not None:
-                    g.hide()
-                    g.deleteLater()
+            self._drop_groups(entry["groups"])
             self.select_group(None)
             self.message.emit("已復原：移除新增的群組")
         elif kind == "created":
@@ -2221,34 +2606,13 @@ class Board(BoardFeatures, QWidget):
                 w.refresh()
             self.message.emit(entry.get("text", "已復原"))
         elif kind == "arrange":
-            snap = entry["snapshot"]
-            for gid in entry["created"]:
-                self._release_collapsed(gid)
-                g = self.groups.pop(gid, None)
-                self.storage.set_group_deleted([gid], True)
-                if g is not None:
-                    g.hide()
-                    g.deleteLater()
-            for gid, (x, y, w_, h_) in snap["group_rects"].items():
-                g = self.groups.get(gid)
-                if g is not None:
-                    g.group.x, g.group.y, g.group.width, g.group.height = x, y, w_, h_
-                    g.apply_geometry()
-                    self.storage.update_group(gid, x=x, y=y, width=w_, height=h_)
-            items = []
-            for i, (x, y) in snap["notes"].items():
-                w = self.notes.get(i)
-                if w is not None:
-                    w.note.x, w.note.y = x, y
-                    w.apply_geometry()
-                    items.append((i, x, y))
-            self.storage.update_positions(items)
+            self._drop_groups(entry["created"])
+            self._restore_snapshot(entry["snapshot"])
             self.message.emit(entry.get("text", "已復原整理前的位置"))
         self.refresh_group_counts()
         self.update_extent()
         self._emit_counts()
         return True
-
     # 舊名稱相容
     undo_delete = undo
 
@@ -2257,9 +2621,6 @@ class Board(BoardFeatures, QWidget):
         self.ensure_selected(w)
         targets = self._targets(w)
         multi = len(targets) > 1
-        if not multi and w.note.type == "section":
-            self.show_section_menu(w, global_pos)
-            return
         dim = theme.TEXT_DIM
         menu = theme.dark_menu(self)
 
@@ -2365,10 +2726,13 @@ class Board(BoardFeatures, QWidget):
             act_refetch = more.addAction(icons.icon("image", dim), "重新抓取預覽")
             if w.note.image_path:
                 act_unpreview = more.addAction(icons.icon("x", dim), "移除預覽圖")
-        act_insert_sec = None
-        if not multi and self._group_at(w.logical_rect().center()) is not None:
+        act_subgroup = None
+        owners = {self._group_at(t.logical_rect().center()) for t in targets}
+        sub_parent = next(iter(owners)) if len(owners) == 1 else None
+        if sub_parent is not None and self.parent_of(sub_parent) is None:
             more.addSeparator()
-            act_insert_sec = more.addAction(icons.icon("sort", dim), "在上方插入分區標題…")
+            act_subgroup = more.addAction(icons.icon("group", dim),
+                                          f"放進新的子群組（{len(targets)} 張）…" if multi else "放進新的子群組…")
         if not multi:
             more.addSeparator()
             if w.note.type in ("text", "link"):
@@ -2386,8 +2750,8 @@ class Board(BoardFeatures, QWidget):
         chosen = menu.exec(global_pos)
         if chosen is None:
             return
-        if act_insert_sec is not None and chosen is act_insert_sec:
-            self.add_section_above(w)
+        if act_subgroup is not None and chosen is act_subgroup:
+            self.new_subgroup(sub_parent, targets)
             return
         if chosen is act_dup:
             self.duplicate_notes(targets)
@@ -2501,8 +2865,12 @@ class Board(BoardFeatures, QWidget):
         sm.addSeparator()
         sort_acts = {sm.addAction(label): key for key, label in SORT_OPTIONS}
         menu.addMenu(sm)
-        act_section = menu.addAction(icons.icon("sort", dim), "新增分區標題…")
-        act_section.setEnabled(not g.collapsed)
+        parent = self.parent_of(g)
+        act_sub = act_out = None
+        if parent is None:
+            act_sub = menu.addAction(icons.icon("group", dim), "新增子群組…")
+        else:
+            act_out = menu.addAction(icons.icon("layout", dim), f"移出「{parent.group.name or '群組'}」")
         menu.addSeparator()
         act_select = menu.addAction(icons.icon("group", dim), "選取群組內便利貼")
         act_gmd = menu.addAction(icons.icon("copy", dim), "複製成 Markdown")
@@ -2522,8 +2890,10 @@ class Board(BoardFeatures, QWidget):
                 g.update()
         elif chosen is act_toggle:
             self.toggle_group(g)
-        elif chosen is act_section:
-            self.add_section_in_group(g, self.to_logical(self.mapFromGlobal(global_pos)))
+        elif act_sub is not None and chosen is act_sub:
+            self.new_subgroup(g, pos=self.to_logical(self.mapFromGlobal(global_pos)))
+        elif act_out is not None and chosen is act_out:
+            self.move_out_of_parent(g)
         elif chosen is act_arrange:
             self.arrange_group(g)
         elif chosen in sort_acts:
@@ -2531,7 +2901,7 @@ class Board(BoardFeatures, QWidget):
         elif chosen is act_gmd:
             self.copy_group_markdown(g)
         elif chosen is act_select:
-            self.set_selection({w.note.id for w in self.group_members(g) if not w.isHidden()})
+            self.set_selection({w.note.id for w in self.all_members(g) if not w.isHidden()})
         elif chosen is act_remove:
             self.remove_group(g)
         elif chosen is act_delete_all:

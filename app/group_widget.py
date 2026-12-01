@@ -110,6 +110,9 @@ class GroupWidget(QWidget):
         self._margin = 0.0
         self._lifted = False
         self._tilt_members: list[int] = []
+        self._tilt_kids: list[int] = []
+        self._outer_tilt = 0.0           # 上層群組拖曳時跟著轉的角度與位移
+        self._outer_off = QPointF()
         self._tilt_anim = QVariantAnimation(self)
         self._tilt_anim.setDuration(140)
         self._tilt_anim.setEasingCurve(QEasingCurve.Type.OutCubic)
@@ -149,12 +152,17 @@ class GroupWidget(QWidget):
         z = self.zoom
         g = self.group
         m = self._margin
-        self.setGeometry(round((g.x - m) * z), round((g.y - m) * z),
+        ox, oy = self._outer_off.x(), self._outer_off.y()
+        self.setGeometry(round((g.x + ox - m) * z), round((g.y + oy - m) * z),
                          max(1, round((g.width + 2 * m) * z)), max(1, round((self.visual_height() + 2 * m) * z)))
 
     # ---------------------------------------------------------------- 拖曳傾斜
-    def set_lifted(self, on: bool, member_ids=()) -> None:
-        """拖曳群組時整組微微傾斜，放開後轉回來。"""
+    def _tilt_margin(self) -> float:
+        rad = math.radians(abs(DRAG_TILT))
+        return math.ceil(max(self.group.width, self.visual_height()) * math.sin(rad) / 2) + 3
+
+    def set_lifted(self, on: bool, member_ids=(), kid_ids=()) -> None:
+        """拖曳群組時整組（含子群組）微微傾斜，放開後轉回來。"""
         if on == self._lifted:
             return
         self._lifted = on
@@ -162,8 +170,8 @@ class GroupWidget(QWidget):
             if not isinstance(self.graphicsEffect(), GroupShadow):
                 self.setGraphicsEffect(GroupShadow(self))
             self._tilt_members = list(member_ids)
-            rad = math.radians(abs(DRAG_TILT))
-            self._margin = math.ceil(max(self.group.width, self.visual_height()) * math.sin(rad) / 2) + 3
+            self._tilt_kids = list(kid_ids)
+            self._margin = self._tilt_margin()
             self.apply_geometry()
         self._tilt_anim.stop()
         self._tilt_anim.setStartValue(self._tilt)
@@ -184,6 +192,7 @@ class GroupWidget(QWidget):
             self._margin = 0.0
             self._sync_members()
             self._tilt_members = []
+            self._tilt_kids = []
             self.setGraphicsEffect(None)       # 放下後移除陰影效果，平常不多花繪製成本
             self.apply_geometry()
             self.update()
@@ -201,6 +210,23 @@ class GroupWidget(QWidget):
             v = w.logical_rect().center() - center
             off = QPointF(v.x() * ca - v.y() * sa - v.x(), v.x() * sa + v.y() * ca - v.y())
             w.set_outer_tilt(self._tilt, off if self._tilt else QPointF())
+        groups = getattr(self.board, "groups", {})
+        for gid in self._tilt_kids:
+            c = groups.get(gid)
+            if c is None:
+                continue
+            v = c.logical_rect().center() - center
+            off = QPointF(v.x() * ca - v.y() * sa - v.x(), v.x() * sa + v.y() * ca - v.y())
+            c.set_outer_tilt(self._tilt, off if self._tilt else QPointF())
+
+    def set_outer_tilt(self, angle: float, off: QPointF) -> None:
+        """子群組：上層群組拖曳傾斜時，用同樣角度繞上層群組中心轉（off 是框中心的位移）。"""
+        self._outer_tilt = angle
+        self._outer_off = QPointF(off) if angle else QPointF()
+        if not self._lifted:
+            self._margin = self._tilt_margin() if angle else 0.0
+        self.apply_geometry()
+        self.update()
 
     def animate_to(self, rect: QRectF) -> None:
         """平滑地移動／縮放到指定範圍（資料立即更新為最終值）。"""
@@ -260,9 +286,10 @@ class GroupWidget(QWidget):
         p.setRenderHint(QPainter.RenderHint.TextAntialiasing)
         p.scale(self.zoom, self.zoom)
         p.translate(self._margin, self._margin)
-        if self._tilt:
+        tilt = self._tilt or self._outer_tilt
+        if tilt:
             p.translate(w / 2, h / 2)
-            p.rotate(self._tilt)
+            p.rotate(tilt)
             p.translate(-w / 2, -h / 2)
 
         outer = QRectF(1, 1, w - 2, h - 2)
