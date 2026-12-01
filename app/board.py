@@ -154,8 +154,14 @@ class Board(BoardFeatures, QWidget):
         self._lower_groups()
         self._convert_sections()
         self._hide_all_collapsed()
-        # 啟動時整理一次：群組內依欄位排列、面板上互不重疊（直接到位，不播動畫）
-        self.relayout_groups([g for g in self.groups.values() if not g.collapsed and self.parent_of(g) is None])
+        # 啟動時整理一次：群組裡的東西不重疊、群組框包住內容，面板上互不重疊（直接到位，不播動畫）
+        from .guide import GUIDE_KIND
+        tops = [g for g in self.groups.values() if not g.collapsed and self.parent_of(g) is None]
+        fresh = [g for g in tops if g.group.kind == GUIDE_KIND and self._members_overlap(g)]
+        if fresh:       # 剛建立的使用說明：便利貼還沒依實際高度排好，整齊排一次
+            self.relayout_groups(fresh, grid=True)
+            self._finish_anim()
+        self.relayout_groups(tops)
         self._finish_anim()
         self.refresh_group_counts()
         self.update_extent()
@@ -579,7 +585,7 @@ class Board(BoardFeatures, QWidget):
             nw.apply_position()
         # 拖到群組上方時，群組框高亮
         center = w.logical_rect().center()
-        target = self._group_at(center)
+        target = self._group_at(center, d.get("bases"))
         for g in self.groups.values():
             g.set_highlight(g is target)
         # 拖到另一張（不在群組內的）便利貼上：提示放開即可建立群組
@@ -719,7 +725,7 @@ class Board(BoardFeatures, QWidget):
             self.set_selection({d["collapse_to"]})
 
     def _preview_layout(self, d: dict, target: GroupWidget | None) -> None:
-        """拖曳中：來源與目標群組裡的其他便利貼即時讓出位置（只改畫面，放開時才存檔）。"""
+        """拖曳中：目標群組的框即時長大包住拖曳中的便利貼，其他便利貼不動（只改畫面，放開時才存檔）。"""
         gids = set(d["src_groups"]) | ({target.group.id} if target is not None else set())
         gids = {gid for gid in gids | d["touched"] if gid in d["bases"] and gid in self.groups}
         # 子群組的變化會影響上層群組：整個家族（上層群組與它的子群組）一起排
@@ -741,7 +747,7 @@ class Board(BoardFeatures, QWidget):
                 group_rects[tid] = d["bases"][tid]
                 continue
             rect, pos = self._plan_group_layout(t, ws, None, dragged_ids, d["bases"][tid],
-                                                child_members=mem, bases=d["bases"])
+                                                child_members=mem, bases=d["bases"], ghost=dragged_ids)
             notes, kids = self._split_plan(pos)
             group_rects[tid] = rect
             group_rects.update(kids)
@@ -858,11 +864,15 @@ class Board(BoardFeatures, QWidget):
     # ---------------------------------------------------------------- 自動排列與防重疊
     def _plan_group_layout(self, g: GroupWidget, ws: list[NoteWidget], cols: int | None = None,
                            dropped=(), base: QRectF | None = None, child_members: dict | None = None,
-                           bases: dict | None = None, extra: dict | None = None) -> tuple[QRectF, dict]:
+                           bases: dict | None = None, extra: dict | None = None, grid: bool = False,
+                           shift: dict | None = None, ghost=()) -> tuple[QRectF, dict]:
         """排列群組：ws 是直接放在群組裡的便利貼；子群組先排好自己的內容，再當成一塊和便利貼一起依欄排列。
         回傳 (群組範圍, {便利貼 id: (x, y), ("g", 子群組 id): 子群組範圍})。
         child_members：{子群組 id: 便利貼 id}，沒給的依幾何判斷；bases：{群組 id: 排列前的範圍}；
-        extra：{群組 id: 範圍}，還不是子群組、但要當成子群組一起排（拖曳中預覽放進來的群組）。"""
+        extra：{群組 id: 範圍}，還不是子群組、但要當成子群組一起排（拖曳中預覽放進來的群組）。
+        grid：依欄位整齊排列（「整理群組」用）；否則自由擺放，只有重疊時讓開。
+        shift：{id: (dx, dy)}，排之前先移動（為連線加寬縫隙時推開）。
+        ghost：自由擺放時只用來撐大群組框、不讓其他東西讓開的 id（拖曳中的預覽）。"""
         bases = bases or {}
         child_members = child_members or {}
         items: list = list(ws)
@@ -881,14 +891,15 @@ class Board(BoardFeatures, QWidget):
                     cws = [self.notes[i] for i in child_members[cid] if i in self.notes]
                 else:
                     cws = self.group_members(c)
-                crect, cpos = self._plan_group_layout_core(c, cws, None, dropped, cbase)
+                crect, cpos = self._plan_group_layout_core(c, cws, None, dropped, cbase, grid, shift, ghost)
                 vis_h = crect.height()
             subs[cid] = (crect, cpos)
             items.append(_Block(cid, crect, vis_h, c.visual_width() if c.collapsed else None))
         for cid, crect in (extra or {}).items():
             subs[cid] = (QRectF(crect), {})
             items.append(_Block(cid, crect, crect.height()))
-        rect, pos = self._plan_group_layout_core(g, items, cols, dropped, base)
+            ghost = set(ghost) | {("g", cid)}        # 預覽放進來的群組：只撐大群組框，放開後其他才讓開
+        rect, pos = self._plan_group_layout_core(g, items, cols, dropped, base, grid, shift, ghost)
         for cid, (crect, cpos) in subs.items():
             x, y = pos.pop(("g", cid))
             dx, dy = x - crect.x(), y - crect.y()
@@ -904,9 +915,60 @@ class Board(BoardFeatures, QWidget):
         groups = {k[1]: v for k, v in pos.items() if isinstance(k, tuple)}
         return notes, groups
 
+    def _plan_free(self, g: GroupWidget, ws: list, dropped=(), base: QRectF | None = None,
+                   shift: dict | None = None, ghost=()) -> tuple[QRectF, dict]:
+        """群組裡自由擺放：便利貼與子群組留在原位置，重疊時讓開（和佈告欄一樣，剛放下的優先）；
+        超出內容區左上方的往內移；群組框只會往右下長大到包住全部內容，不會自動縮小。回傳 (群組範圍, {id: (x, y)})。"""
+        base = QRectF(base) if base is not None else g.full_rect()
+        x0 = base.x() + GROUP_PAD
+        y0 = base.y() + GROUP_HEADER + GROUP_PAD / 2
+        shift = shift or {}
+        dropped = set(dropped)
+        rects = {}
+        for w in ws:
+            r = w.logical_rect()
+            dx, dy = shift.get(w.note.id, (0.0, 0.0))
+            rects[w.note.id] = r.translated(dx, dy)
+        ghost = set(ghost)
+        for k, r in rects.items():      # 超出內容區左上方（例如蓋到標題列）：往內移，不讓群組框往左上長
+            if k not in ghost and (r.left() < x0 or r.top() < y0):
+                rects[k] = r.translated(max(0.0, x0 - r.left()), max(0.0, y0 - r.top()))
+        order = [w.note.id for w in ws if w.note.id in dropped and w.note.id not in ghost] + [w.note.id for w in sorted(
+            (w for w in ws if w.note.id not in dropped and w.note.id not in ghost),
+            key=lambda w: (rects[w.note.id].y(), rects[w.note.id].x()))]
+        placed: list[QRectF] = []
+        pos = {}
+        for k in rects:
+            if k in ghost:
+                pos[k] = (rects[k].x(), rects[k].y())
+        for k in order:
+            r = rects[k]
+            if any(r.adjusted(1, 1, -1, -1).intersects(p) for p in placed):
+                spot = self._free_spot(r, placed, self.snap_grid, x0, y0)
+                r = QRectF(spot.x(), spot.y(), r.width(), r.height())
+            placed.append(r)
+            pos[k] = (r.x(), r.y())
+        left, top = base.x(), base.y()
+        right, bottom = base.right(), base.bottom()
+        allr = placed + [rects[k] for k in rects if k in ghost]
+        if allr:
+            left = min(left, min(r.left() for r in allr) - GROUP_PAD)
+            top = min(top, min(r.top() for r in allr) - GROUP_HEADER - GROUP_PAD / 2)
+            right = max(right, max(r.right() for r in allr) + GROUP_PAD)
+            bottom = max(bottom, max(r.bottom() for r in allr) + GROUP_PAD)
+        dx, dy = max(0.0, -left), max(0.0, -top)     # 不能超出佈告欄左上角
+        if dx or dy:
+            pos = {k: (x + dx, y + dy) for k, (x, y) in pos.items()}
+            left, top, right, bottom = left + dx, top + dy, right + dx, bottom + dy
+        rect = QRectF(left, top, max(GROUP_MIN_W, right - left), max(GROUP_MIN_H, bottom - top))
+        return rect, pos
+
     def _plan_group_layout_core(self, g: GroupWidget, ws: list[NoteWidget], cols: int | None = None,
-                                dropped=(), base: QRectF | None = None) -> tuple[QRectF, dict]:
+                                dropped=(), base: QRectF | None = None, grid: bool = False,
+                                shift: dict | None = None, ghost=()) -> tuple[QRectF, dict]:
         """依便利貼所在的欄位排進群組（欄內由上到下），回傳 (群組範圍, {id: (x, y)})。"""
+        if not grid and cols is None:
+            return self._plan_free(g, ws, dropped, base, shift, ghost)
         base = QRectF(base) if base is not None else g.full_rect()
         x0 = base.x() + GROUP_PAD
         half = ARRANGE_GAP / 2
@@ -988,8 +1050,10 @@ class Board(BoardFeatures, QWidget):
         return rect, pos
 
     def relayout_groups(self, gs: list[GroupWidget], dropped=(), cols: int | None = None,
-                        last=(), members: dict | None = None, bases: dict | None = None) -> None:
-        """重新排列群組內的便利貼、群組縮放到剛好大小，再讓整個面板互不重疊。
+                        last=(), members: dict | None = None, bases: dict | None = None,
+                        grid: bool = False, shift: dict | None = None) -> None:
+        """重新排列群組內的便利貼（預設自由擺放、只避開重疊；grid：依欄整理）、群組框包住內容，
+        再讓整個面板互不重疊。
         子群組會改成排它的上層群組（子群組的大小會影響上層群組）。"""
         self._finish_anim()
         given = members or {}
@@ -1012,7 +1076,7 @@ class Board(BoardFeatures, QWidget):
                 members[cid] = set(given[cid]) if cid in given else {w.note.id for w in self.group_members(c)}
             if ws or kids:
                 rect, pos = self._plan_group_layout(t, ws, cols, dropped, (bases or {}).get(tid),
-                                                    child_members=members, bases=bases)
+                                                    child_members=members, bases=bases, grid=grid, shift=shift)
                 notes, sub = self._split_plan(pos)
                 group_rects[tid] = rect
                 group_rects.update(sub)
@@ -1074,8 +1138,9 @@ class Board(BoardFeatures, QWidget):
             self.relayout_groups([g])
 
     @staticmethod
-    def _free_spot(r: QRectF, placed: list[QRectF], snap: bool = False) -> QPointF:
-        """找離 r 最近、不與 placed 重疊（保留間距）的位置。snap：讓開的位置對齊格點。"""
+    def _free_spot(r: QRectF, placed: list[QRectF], snap: bool = False,
+                   min_x: float = 0.0, min_y: float = 0.0) -> QPointF:
+        """找離 r 最近、不與 placed 重疊（保留間距）的位置，不小於 (min_x, min_y)。snap：讓開的位置對齊格點。"""
         gap = ARRANGE_GAP
         w, h = r.width(), r.height()
         xs, ys = {r.x()}, {r.y()}
@@ -1087,7 +1152,7 @@ class Board(BoardFeatures, QWidget):
                 xs.update((p.right() + gap, p.left() - gap - w))
                 ys.update((p.bottom() + gap, p.top() - gap - h))
         cands = sorted(((x - r.x()) ** 2 + (y - r.y()) ** 2, x, y)
-                       for x in xs for y in ys if x >= 0 and y >= 0)
+                       for x in xs for y in ys if x >= min_x - 0.01 and y >= min_y - 0.01)
         pad = gap - 0.5
         for _, x, y in cands:
             q = QRectF(x, y, w, h).adjusted(-pad, -pad, pad, pad)
@@ -1102,17 +1167,19 @@ class Board(BoardFeatures, QWidget):
             self.link_layer._gapcheck.start()
             return
         runs = getattr(self, "_gap_runs", 0)
-        if runs >= 3:               # 防止來回調整：連續調整幾次後就停，等下一次使用者操作
+        if runs >= 10:              # 防止來回調整：連續調整幾次後就停，等下一次使用者操作
             self._gap_runs = 0
             return
         changed = []
+        mm = self._members_map()
+        child_members = {gid: {w.note.id for w in ws} for gid, ws in mm.items()}
         for g in self.groups.values():
             if self.parent_of(g) is not None or g.collapsed or self._group_hidden(g):
                 continue
-            ws = self.group_members(g)
+            ws = mm.get(g.group.id, [])
             if not ws and not self.children_of(g):
                 continue
-            rect, pos = self._plan_group_layout(g, ws)
+            rect, pos = self._plan_group_layout(g, ws, child_members=child_members)
             notes, subs = self._split_plan(pos)
             full = g.full_rect()
             moved = any(abs(self.notes[i].note.x - x) > 0.5 or abs(self.notes[i].note.y - y) > 0.5
@@ -1126,17 +1193,19 @@ class Board(BoardFeatures, QWidget):
         if changed:
             self._gap_runs = runs + 1
             self.relayout_groups(changed)
+            self.link_layer._gapcheck.start()      # 路線重新穩定後再檢查一次（可能還有別的縫隙）
             return
-        if self._push_apart_for_lanes():
+        if self._push_apart_for_lanes(mm):
             self._gap_runs = runs + 1
+            self.link_layer._gapcheck.start()
             return
         self._gap_runs = 0
 
     def _anims_running(self) -> bool:
         return self._anim.state() == QVariantAnimation.State.Running
 
-    def _push_apart_for_lanes(self) -> bool:
-        """面板上（不在群組裡的）便利貼或群組之間，好幾條連線並排穿過的縫隙太窄：把右邊（下面）的推開。"""
+    def _push_apart_for_lanes(self, members: dict | None = None) -> bool:
+        """面板上或群組裡，好幾條連線並排穿過（或直接連線）的縫隙太窄：把右邊（下面）的推開。"""
         if not self.links:
             return False
         lanes = self.link_layer.lane_clusters()
@@ -1144,12 +1213,60 @@ class Board(BoardFeatures, QWidget):
         for gid, g in self.groups.items():
             if self.parent_of(g) is None and not self._group_hidden(g):
                 units.append((("g", gid), g.logical_rect(), True))
-        owned = set()
-        for g in self.groups.values():
-            owned |= {w.note.id for w in self.group_members(g)}
+        if members is None:
+            members = self._members_map()
+        owned = {w.note.id for ws in members.values() for w in ws}
         for i, w in self.notes.items():
             if i not in owned and not w.isHidden() and not self._is_collapsed_hidden(i):
                 units.append((("n", i), w.logical_rect(), not w.note.pinned))
+        containers = [(None, units)]
+        for gid, g in self.groups.items():      # 群組裡：直接放在裡面的便利貼與子群組
+            if g.collapsed or self._group_hidden(g):
+                continue
+            us = [(("n", w.note.id), w.logical_rect(), True) for w in members.get(gid, ())]
+            us += [(("g", c.group.id), c.logical_rect(), True) for c in self.children_of(g)]
+            if len(us) > 1:
+                containers.append((g, us))
+        for owner, units in containers:
+            hit = self._lane_push(units, lanes)
+            if hit is None:
+                continue
+            horiz, d, key, other, coord = hit
+            if owner is not None:
+                # 群組裡：縫隙另一邊的東西整批推開（像插進一欄／一列），保持原本的相對位置
+                def kid(u):
+                    return u[0][1] if u[0][0] == "n" else ("g", u[0][1])
+                far = [u for u in units if (u[1].top() if horiz else u[1].left()) >= coord - 0.5] if d > 0                     else [u for u in units if (u[1].bottom() if horiz else u[1].right()) <= coord + 0.5]
+                mv = (0.0, d) if horiz else (d, 0.0)
+                self.relayout_groups([owner], dropped={kid(u) for u in units},
+                                     shift={kid(u): mv for u in far})
+                return True
+            dx, dy = (0.0, d) if horiz else (d, 0.0)
+            note_pos, group_rects = {}, {}
+            kind, i = key[0]
+            if kind == "n":
+                w = self.notes[i]
+                note_pos[i] = (w.note.x + dx, w.note.y + dy)
+            else:
+                g = self.groups[i]
+                fam = [g] + self.children_of(g)
+                for f in fam:
+                    group_rects[f.group.id] = f.full_rect().translated(dx, dy)
+                    ids = {w.note.id for w in self.group_members(f)} | self._collapsed_hidden.get(f.group.id, set())
+                    for m in ids:
+                        if m in self.notes:
+                            o = self.notes[m]
+                            note_pos[m] = (o.note.x + dx, o.note.y + dy)
+            if any(x < 0 or y < 0 for x, y in note_pos.values()) \
+                    or any(r.x() < 0 or r.y() < 0 for r in group_rects.values()):
+                continue
+            self.settle(first=[other, key[0]], group_rects=group_rects, note_pos=note_pos)
+            return True
+        return False
+
+    def _lane_push(self, units: list, lanes: list):
+        """在一組互相避讓的東西裡，找第一個「連線並排穿過、縫隙不夠」的地方。
+        回傳 (是不是水平縫隙, 要推開的距離, 要移動的 unit, 另一邊的 key, 縫隙位置)；都夠寬回傳 None。"""
         todo = [(horiz, coord, lo, hi, lane_gap(n), None) for horiz, coord, lo, hi, n in sorted(lanes, key=lambda c: -c[4])]
         # 直接連線、面對面的兩個東西：間距至少 DIRECT_GAP
         by_key = {u[0]: u for u in units}
@@ -1202,29 +1319,8 @@ class Board(BoardFeatures, QWidget):
                 key, d = a, -lack
             else:
                 continue
-            dx, dy = (0.0, d) if horiz else (d, 0.0)
-            note_pos, group_rects = {}, {}
-            kind, i = key[0]
-            if kind == "n":
-                w = self.notes[i]
-                note_pos[i] = (w.note.x + dx, w.note.y + dy)
-            else:
-                g = self.groups[i]
-                fam = [g] + self.children_of(g)
-                for f in fam:
-                    group_rects[f.group.id] = f.full_rect().translated(dx, dy)
-                    ids = {w.note.id for w in self.group_members(f)} | self._collapsed_hidden.get(f.group.id, set())
-                    for m in ids:
-                        if m in self.notes:
-                            o = self.notes[m]
-                            note_pos[m] = (o.note.x + dx, o.note.y + dy)
-            if any(x < 0 or y < 0 for x, y in note_pos.values()) \
-                    or any(r.x() < 0 or r.y() < 0 for r in group_rects.values()):
-                continue
-            other = a[0] if key is c else c[0]
-            self.settle(first=[other, key[0]], group_rects=group_rects, note_pos=note_pos)
-            return True
-        return False
+            return horiz, d, key, (a[0] if key is c else c[0]), coord
+        return None
 
     def snap_active(self) -> bool:
         """拖曳時是否吸附格點：開啟「吸附格點」且沒有按住 Alt。"""
@@ -1418,15 +1514,42 @@ class Board(BoardFeatures, QWidget):
         return [self.notes[i] for i in ids if i in self.notes]
 
     # ================================================================== 群組
-    def _group_at(self, point: QPointF) -> GroupWidget | None:
-        """點所在的群組；子群組優先於上層群組。"""
-        hits = [g for g in self.groups.values() if g.logical_rect().contains(point) and not self._group_hidden(g)]
+    def _group_at(self, point: QPointF, rects: dict | None = None) -> GroupWidget | None:
+        """點所在的群組；子群組優先於上層群組。rects：{群組 id: 範圍}，用來取代目前的範圍
+        （拖曳中群組框為了預覽而長大，判斷時用原本的大小，免得框追著游標一直長大）。"""
+        if rects:
+            hits = [g for g in self.groups.values() if not self._group_hidden(g)
+                    and (rects[g.group.id] if g.group.id in rects and not g.collapsed
+                         else g.logical_rect()).contains(point)]
+        else:
+            hits = [g for g in self.groups.values() if g.logical_rect().contains(point) and not self._group_hidden(g)]
         return max(hits, key=lambda g: (self.parent_of(g) is not None, g.group.z, g.group.id)) if hits else None
 
     def _owner_full(self, point: QPointF) -> GroupWidget | None:
         """依展開時的完整範圍判斷點屬於哪個群組（收合時用）。"""
         hits = [g for g in self.groups.values() if g.full_rect().contains(point)]
         return max(hits, key=lambda g: (self.parent_of(g) is not None, g.group.z, g.group.id)) if hits else None
+
+    def _members_map(self) -> dict:
+        """一次算出每個展開群組直接放在裡面的便利貼（和 group_members 相同的判斷，但只掃一次）：{群組 id: [便利貼]}。"""
+        out: dict = {}
+        if not self.groups:
+            return out
+        # 群組範圍只算一次；依 _group_at 的優先順序（子群組、z 較大者優先）排好，找第一個包含的
+        gs = sorted(((g, g.logical_rect()) for g in self.groups.values() if not self._group_hidden(g)),
+                    key=lambda t: (self.parent_of(t[0]) is not None, t[0].group.z, t[0].group.id), reverse=True)
+        for w in self.notes.values():
+            if self._is_collapsed_hidden(w.note.id):
+                continue
+            c = w.logical_rect().center()
+            g = next((g for g, r in gs if r.contains(c)), None)
+            if g is not None and not g.collapsed:
+                out.setdefault(g.group.id, []).append(w)
+        return out
+
+    def _members_overlap(self, g: GroupWidget) -> bool:
+        rs = [w.logical_rect().adjusted(1, 1, -1, -1) for w in self.group_members(g)]
+        return any(rs[i].intersects(rs[j]) for i in range(len(rs)) for j in range(i + 1, len(rs)))
 
     def group_members(self, g: GroupWidget) -> list[NoteWidget]:
         """直接放在群組裡（不在子群組裡）的便利貼：中心點落在群組內、且最上層群組就是它。
@@ -1642,11 +1765,14 @@ class Board(BoardFeatures, QWidget):
                 if o not in fam:
                     o.lower()
 
-    def _group_drop_target(self, g: GroupWidget, p: QPointF):
-        """拖曳群組到 p：回傳 (交換位置的群組, 要放進去成為子群組的群組)。"""
+    def _group_drop_target(self, g: GroupWidget, p: QPointF, orig: dict | None = None):
+        """拖曳群組到 p：回傳 (交換位置的群組, 要放進去成為子群組的群組)。
+        orig：{群組 id: 範圍}，預覽中長大的群組用原本的範圍判斷。"""
         fam = {g.group.id} | {c.group.id for c in self.children_of(g)}
+        orig = orig or {}
         hits = [o for o in self.groups.values()
-                if o.group.id not in fam and not self._group_hidden(o) and o.logical_rect().contains(p)]
+                if o.group.id not in fam and not self._group_hidden(o)
+                and (orig[o.group.id] if o.group.id in orig else o.logical_rect()).contains(p)]
         if not hits:
             return None, None
         o = max(hits, key=lambda o: (self.parent_of(o) is not None, o.group.z, o.group.id))
@@ -1702,7 +1828,10 @@ class Board(BoardFeatures, QWidget):
             p = self.to_logical(cur)
             parent = self.parent_of(g)
             d["inside_parent"] = parent is not None and parent.logical_rect().contains(p)
-            swap, nest = self._group_drop_target(g, p)
+            orig = {}
+            for _pos, rs in d.get("nest_orig", {}).values():
+                orig.update(rs)
+            swap, nest = self._group_drop_target(g, p, orig)
             lit = swap or nest
             old = d["swap"] or d["nest"]
             if lit is not old:
@@ -2149,7 +2278,7 @@ class Board(BoardFeatures, QWidget):
         if self.children_of(g):
             # 有子群組：維持便利貼與子群組各欄的順序，只把位置對齊整理
             snapshot = self._snapshot()
-            self.relayout_groups([g])
+            self.relayout_groups([g], grid=True)
             self._finish_anim()
             self._commit_layout(snapshot, [], f"已整理群組「{g.group.name}」")
             return

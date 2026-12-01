@@ -1144,7 +1144,7 @@ class BoardFeatures:
                 free.append(("n", note.id))
         self._raise_pinned()
         if gs:
-            self.relayout_groups(list(gs.values()), dropped=set(created))
+            self.relayout_groups(list(gs.values()))     # 副本蓋到原本那張：副本讓開（原本的不動）
         if free:
             self.settle(last=free)
         self.set_selection({i for i in created if not self.notes[i].isHidden()})
@@ -1286,7 +1286,7 @@ class BoardFeatures:
                 w.note.x, w.note.y = x, y
                 w.apply_position()
             self._commit_layout(snapshot, [], f"已將群組「{g.group.name}」{label}排序")
-            self.relayout_groups([g])
+            self.relayout_groups([g], grid=True)
             return
         ws = sorted(ws, key=kf, reverse=rev)
         col_w = max(w.note.width for w in ws)
@@ -2193,7 +2193,7 @@ class BoardFeatures:
             for nid in ids:
                 self._make_widget(self.storage.get_note(nid))
             self._restack()
-            self.relayout_groups([g])
+            self.relayout_groups([g], grid=True)
             self._finish_anim()
             self.refresh_group_counts()
             self.update_extent()
