@@ -139,3 +139,7 @@ app/clipboard.py     剪貼簿／拖放內容判斷
 app/theme.py         色票、QSS 樣式、深色標題列
 app/icons.py         內嵌 SVG 圖示
 ```
+
+## 授權
+
+[MIT](LICENSE)

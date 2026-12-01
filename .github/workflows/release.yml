@@ -14,9 +14,9 @@ jobs:
   build-windows:
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.14"
           cache: pip
@@ -39,10 +39,10 @@ jobs:
           Compress-Archive -Path dist\PinBoard -DestinationPath $zip
           "zip=$zip" >> $env:GITHUB_OUTPUT
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
-          name: ${{ steps.pkg.outputs.zip }}
           path: ${{ steps.pkg.outputs.zip }}
+          archive: false      # 已經是 zip，直接上傳，避免 zip 包 zip
 
       - name: Create release
         if: github.ref_type == 'tag'
