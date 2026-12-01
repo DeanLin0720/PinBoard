@@ -2423,10 +2423,10 @@ class Board(BoardFeatures, QWidget):
             a.setChecked(abs(theme.FONT_SCALE - scale) < 0.01)
             theme_acts[a] = ("font", scale)
         look.addMenu(fs)
-        act_map = look.addAction(icons.icon("map", dim), "顯示小地圖")
+        act_map = look.addAction("顯示小地圖")
         act_map.setCheckable(True)
         act_map.setChecked(self.view.minimap.enabled_by_user)
-        act_snap = look.addAction(icons.icon("align", dim), "吸附格點（按住 Alt 可自由移動）")
+        act_snap = look.addAction("吸附格點（按住 Alt 可自由移動）")
         act_snap.setCheckable(True)
         act_snap.setChecked(self.snap_grid)
         menu.addMenu(look)
@@ -2492,6 +2492,7 @@ class Board(BoardFeatures, QWidget):
             mm.enabled_by_user = act_map.isChecked()
             self.storage.set_setting("minimap", mm.enabled_by_user)
             mm.refresh()
+            self.message.emit("已顯示小地圖（左下角）" if mm.enabled_by_user else "已隱藏小地圖")
             return
         if chosen is not None and chosen is act_all_preview:
             self.toggle_preview(previews, hide=not all_hidden)
@@ -3658,7 +3659,7 @@ class HintBar(QLabel):
 
 
 class MiniMap(QWidget):
-    """左下角小地圖：整個佈告欄的縮圖，點擊或拖曳快速移動畫面。內容比視窗大時才顯示。"""
+    """左下角小地圖：整個佈告欄的縮圖，點擊或拖曳快速移動畫面。開啟時一直顯示。"""
     MAX_W = 220
     MAX_H = 150
 
@@ -3684,9 +3685,7 @@ class MiniMap(QWidget):
         return min((self.width() - 8) / ew, (self.height() - 8) / eh)
 
     def refresh(self) -> None:
-        b = self.view.board
-        vp = self.view.viewport()
-        need = self.enabled_by_user and (b.width() > vp.width() + 2 or b.height() > vp.height() + 2)
+        need = self.enabled_by_user
         if need:
             ew, eh = self._extent()
             s = min(self.MAX_W / ew, self.MAX_H / eh)
