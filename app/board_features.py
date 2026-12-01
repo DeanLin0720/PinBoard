@@ -6,14 +6,15 @@ from __future__ import annotations
 
 import calendar
 import math
+import time
 from datetime import datetime, timedelta
 from pathlib import Path
 
 from PySide6.QtCore import QPointF, QRect, QRectF, Qt, QTimer, QUrl
-from PySide6.QtGui import QColor, QCursor, QPainter, QPen, QPolygonF
+from PySide6.QtGui import QColor, QCursor, QPainter, QPainterPath, QPen, QPolygonF
 from PySide6.QtWidgets import QApplication, QWidget
 
-from . import theme
+from . import link_route, theme
 from .clipboard import NoteSpec
 
 REPEAT_LABELS = {"": "不重複", "daily": "每天", "weekdays": "平日（週一～週五）", "weekly": "每週", "monthly": "每月"}
@@ -156,8 +157,16 @@ def _edge_point(r: QRectF, toward: QPointF) -> QPointF:
 
 class LinkLayer(QWidget):
     """畫便利貼之間的箭頭：在便利貼上方（群組內便利貼間距小，畫在下面會被擋住），不攔截滑鼠。
+    路線是直角折線，繞過其他便利貼與收合的群組（見 link_route）；找不到路時才畫直線。
     起點畫小圓點、終點畫箭頭，外圍加一圈半透明描邊，壓在便利貼內容上也看得清楚。"""
     INSET = 6.0       # 端點稍微伸進便利貼裡，相鄰便利貼之間的短連線也看得出來
+    RADIUS = 7.0      # 轉角的圓角
+    BUDGET = 0.006    # 連續移動時每次重畫找路的時間上限（秒）
+    BUSY_OBS = 8      # 拖曳中，找路範圍裡障礙物超過這麼多就先用簡單路線（大範圍找路要十幾毫秒）
+    IDLE_BUDGET = 0.012   # 平常（載入、整理後）每次重畫／每一輪找路的時間上限；其餘分次慢慢找
+    BUSY = 0.12       # 上次移動後這段時間內算「連續移動中」（秒）
+    SETTLE = 150      # 停下來多久後把所有路線重新找好（毫秒）
+    SPREAD = 12.0     # 同一端多條連線的出入口間距
 
     def __init__(self, board):
         super().__init__(board)
@@ -165,11 +174,132 @@ class LinkLayer(QWidget):
         self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
         self.setAttribute(Qt.WidgetAttribute.WA_NoSystemBackground, True)
         # 這個圖層蓋住整個佈告欄：整片重畫會連帶讓底下所有便利貼重畫，
-        # 所以便利貼移動時只重畫跟它有關的連線範圍（上一次畫的位置＋新位置）。
+        # 所以便利貼移動時只重畫受影響的連線範圍（上一次畫的位置＋新位置）。
         self._rects: dict[int, QRect] = {}
         self._pending_rect = QRect()
+        # 路線快取：連線 id -> (兩端範圍, 障礙物範圍, 路線點, 找路範圍)
+        self._routes: dict[int, tuple] = {}
+        self._dirty: set[int] = set()           # 需要重新找路的連線
+        self._known: dict = {}                  # 端點／障礙物上次的範圍，用來判斷移動影響哪些路線
+        self._obstacles = None                  # 一次重畫／整理裡共用的障礙物清單
+        self._offs = None                       # 同一端有多條連線時，各條出入口沿邊錯開的距離
+        self._flush_queued = False
+        self._drawn: dict[int, tuple] = {}      # 上次畫的路線與是否強調：沒變就不重畫
+        # 每次重畫最多花 BUDGET（拖曳中）或 IDLE_BUDGET 秒找路；來不及的先用簡單路線（或沿用舊路線），
+        # 停下來 SETTLE 毫秒後再分幾輪全部找好，畫面不會卡住。
+        self._stale: set[int] = set()
+        self._last_move = 0.0
+        self._deadline = None
+        self._busy = False
+        self._settle = QTimer(self)
+        self._settle.setSingleShot(True)
+        self._settle.setInterval(self.SETTLE)
+        self._settle.timeout.connect(self._settle_now)
 
-    def _segment(self, lid: int, s: int, d: int, sel=()):
+    # ------------------------------------------------------------ 找路
+    @staticmethod
+    def _rt(r: QRectF) -> tuple:
+        return (r.left(), r.top(), r.right(), r.bottom())
+
+    @staticmethod
+    def _overlap(r, q) -> bool:
+        return r[0] < q[2] and q[0] < r[2] and r[1] < q[3] and q[1] < r[3]
+
+    @staticmethod
+    def _contains(r, q) -> bool:
+        return r[0] <= q[0] and r[1] <= q[1] and q[2] <= r[2] and q[3] <= r[3]
+
+    def _obstacle_list(self) -> list:
+        """看得到的便利貼與收合的群組：[(端點 key, 範圍)]。"""
+        if self._obstacles is None:
+            b = self.board
+            out = [(nid, self._rt(w.logical_rect())) for nid, w in b.notes.items() if not w.isHidden()]
+            out += [(("g", gid), self._rt(g.logical_rect())) for gid, g in b.groups.items()
+                    if g.collapsed and not g.isHidden()]
+            self._obstacles = out
+        return self._obstacles
+
+    def _port_offsets(self) -> dict:
+        """連線 id -> (起點偏移, 終點偏移)，每個偏移是 (左右邊, 上下邊) 沿著邊的距離。
+        同一端的連線依另一端的位置排序後錯開：左右邊依上下排、上下邊依左右排，線不會交叉。"""
+        if self._offs is None:
+            b = self.board
+            ends: dict = {}
+            centers: dict = {}
+            for lid, (s, d) in b.links.items():
+                for me, other in ((s, d), (d, s)):
+                    if other not in centers:
+                        w = b.link_end(other)
+                        centers[other] = w.logical_rect().center() if w is not None else None
+                    c = centers[other]
+                    if c is not None:
+                        ends.setdefault(me, []).append((lid, c.x(), c.y()))
+            offs: dict = {}
+            for me, items in ends.items():
+                n = len(items)
+                if n < 2:
+                    continue
+                v = {lid: (k - (n - 1) / 2) * self.SPREAD
+                     for k, (lid, _x, _y) in enumerate(sorted(items, key=lambda t: (t[2], t[1], t[0])))}
+                h = {lid: (k - (n - 1) / 2) * self.SPREAD
+                     for k, (lid, _x, _y) in enumerate(sorted(items, key=lambda t: (t[1], t[2], t[0])))}
+                for lid, _x, _y in items:
+                    offs[(lid, me)] = (v[lid], h[lid])
+            self._offs = offs
+        return self._offs
+
+    def _start_budget(self) -> None:
+        now = time.perf_counter()
+        self._busy = now - self._last_move < self.BUSY
+        self._deadline = now + (self.BUDGET if self._busy else self.IDLE_BUDGET)
+
+    def _defer(self, lid: int, ends, cached):
+        """先不找路：端點沒動就沿用舊路線，有動（或還沒有路線）就先畫不繞路的簡單折線；停下來再找。"""
+        self._stale.add(lid)
+        if not self._settle.isActive():
+            self._settle.start()
+        if cached is not None and cached[0] == ends:
+            return cached[2]
+        pts = link_route.route(ends[0], ends[1], [], ends[2], ends[3])
+        self._routes[lid] = (ends, None, pts, link_route.region(ends[0], ends[1]))
+        return pts
+
+    def _route(self, lid: int, s, d, ra: QRectF, rc: QRectF):
+        offs = self._port_offsets()
+        oa, oc = offs.get((lid, s), (0.0, 0.0)), offs.get((lid, d), (0.0, 0.0))
+        ends = (self._rt(ra), self._rt(rc), oa, oc)
+        cached = self._routes.get(lid)
+        if cached is not None and cached[0] == ends and lid not in self._dirty:
+            return cached[2]
+        self._dirty.discard(lid)
+        busy = self._deadline is not None and self._busy
+        if self._deadline is not None and (time.perf_counter() > self._deadline
+                                           or (busy and cached is not None and cached[0] == ends)):
+            # 時間用完，或拖曳中只是旁邊的東西在動：先不找
+            return self._defer(lid, ends, cached)
+        ea, ec = ends[0], ends[1]
+        reg = link_route.region(ea, ec)
+        obs = []
+        for key, r in self._obstacle_list():
+            if key == s or key == d or not self._overlap(r, reg):
+                continue
+            # 群組端點裡面的便利貼、包住端點的東西都不算障礙
+            if (self._contains(ea, r) or self._contains(ec, r)
+                    or self._contains(r, ea) or self._contains(r, ec)):
+                continue
+            obs.append(r)
+        okey = tuple(obs)
+        if cached is not None and cached[0] == ends and cached[1] == okey:
+            self._stale.discard(lid)
+            return cached[2]
+        if busy and len(obs) > self.BUSY_OBS:
+            return self._defer(lid, ends, cached)
+        self._stale.discard(lid)
+        pts = link_route.route(ea, ec, obs, oa, oc)
+        self._routes[lid] = (ends, okey, pts, reg)
+        return pts
+
+    def _segment(self, lid: int, s, d, sel=()):
         b = self.board
         a, c = b.link_end(s), b.link_end(d)
         if a is None or c is None:
@@ -177,47 +307,149 @@ class LinkLayer(QWidget):
         ra, rc = a.logical_rect(), c.logical_rect()
         if ra.contains(rc) or rc.contains(ra):      # 便利貼連到自己所在的群組：看不出方向，不畫
             return None
-        if ra.intersects(rc) and not (isinstance(s, tuple) or isinstance(d, tuple)):
+        grouped = isinstance(s, tuple) or isinstance(d, tuple)
+        if ra.intersects(rc) and not grouped:
             return None
         k = self.INSET
-        p1 = _edge_point(ra.adjusted(k, k, -k, -k), rc.center())
-        p2 = _edge_point(rc.adjusted(k / 2, k / 2, -k / 2, -k / 2), ra.center())
+        route = None if ra.intersects(rc) else self._route(lid, s, d, ra, rc)
+        if route and len(route) >= 2:
+            pts = [QPointF(x, y) for x, y in route]
+            pts[0] = self._push_in(pts[0], pts[1], k)
+            pts[-1] = self._push_in(pts[-1], pts[-2], k / 2)
+        else:
+            pts = [_edge_point(ra.adjusted(k, k, -k, -k), rc.center()),
+                   _edge_point(rc.adjusted(k / 2, k / 2, -k / 2, -k / 2), ra.center())]
         sg = getattr(b, "selected_group", None)
         hot = s in sel or d in sel or (sg is not None and ("g", sg) in (s, d))
-        return (lid, p1, p2, theme.note_colors(b.link_color(s))["ac"], hot)
+        return (lid, pts[0], pts[-1], theme.note_colors(b.link_color(s))["ac"], hot, pts)
+
+    @staticmethod
+    def _push_in(p: QPointF, nxt: QPointF, k: float) -> QPointF:
+        """端點往便利貼裡面（與下一點相反的方向）推 k。"""
+        dx, dy = p.x() - nxt.x(), p.y() - nxt.y()
+        n = math.hypot(dx, dy)
+        if n < 1e-6:
+            return p
+        return QPointF(p.x() + dx / n * k, p.y() + dy / n * k)
 
     def segments(self):
-        """[(連線 id, 起點, 終點, 顏色, 是否強調)]，邏輯座標。"""
+        """[(連線 id, 起點, 終點, 顏色, 是否強調, 路線點)]，邏輯座標。"""
         sel = getattr(self.board, "selection", set())
+        self._obstacles = self._offs = None
+        self._start_budget()
+        links = self.board.links
+        if len(self._routes) > len(links):          # 刪掉的連線不留快取
+            for lid in [k for k in self._routes if k not in links]:
+                del self._routes[lid]
         out = []
-        for lid, (s, d) in self.board.links.items():
+        for lid, (s, d) in links.items():
             seg = self._segment(lid, s, d, sel)
             if seg is not None:
                 out.append(seg)
+        self._obstacles = self._offs = None
         return out
 
-    def _seg_rect(self, p1: QPointF, p2: QPointF) -> QRect:
+    def _seg_rect(self, pts) -> QRect:
         z = self.board.zoom
         m = 16 * max(z, 0.5) + 6          # 箭頭、圓點、描邊與強調時加粗的範圍
-        return QRectF(QPointF(p1.x() * z, p1.y() * z), QPointF(p2.x() * z, p2.y() * z)).normalized() \
+        xs = [q.x() for q in pts]
+        ys = [q.y() for q in pts]
+        return QRectF(QPointF(min(xs) * z, min(ys) * z), QPointF(max(xs) * z, max(ys) * z)) \
             .adjusted(-m, -m, m, m).toAlignedRect()
 
-    def note_moved(self, nid: int) -> None:
-        """便利貼移動／顯示／隱藏：只重畫跟它相連的連線（舊位置與新位置）。"""
+    def note_moved(self, key) -> None:
+        """便利貼／群組移動、顯示、隱藏或選取改變：
+        跟它相連的連線，以及路線範圍碰到它舊位置或新位置的連線，都要重新找路、重畫。"""
         b = self.board
         if not b.links:
             return
+        w = b.link_end(key)
+        new = self._rt(w.logical_rect()) if w is not None else None
+        old = self._known.get(key)
+        if new is None:
+            self._known.pop(key, None)
+        else:
+            self._known[key] = new
+        changed = old != new
+        if changed:
+            self._last_move = time.perf_counter()
+            self._settle.start()
         for lid, (s, d) in b.links.items():
-            if nid != s and nid != d:
+            touch = key == s or key == d
+            if not changed:
+                # 只是選取改變（連線加粗）：重畫就好，不用重新找路
+                r = self._rects.get(lid) if touch else None
+                if r is not None:
+                    self.update(r)
                 continue
-            old = self._rects.pop(lid, None)
+            if not touch:
+                cached = self._routes.get(lid)
+                if cached is None or not any(r is not None and self._overlap(r, cached[3]) for r in (old, new)):
+                    continue
+            self._dirty.add(lid)
+        if self._dirty and not self._flush_queued:
+            self._flush_queued = True
+            QTimer.singleShot(0, self._flush)
+
+    def _flush(self) -> None:
+        """一次處理這段時間內需要重新找路的連線：重畫舊位置與新位置。"""
+        self._flush_queued = False
+        if not self._dirty:
+            return
+        b = self.board
+        sel = getattr(b, "selection", set())
+        self._obstacles = self._offs = None
+        self._start_budget()
+        for lid in list(self._dirty):
+            self._redo(lid, sel)
+            self._dirty.discard(lid)
+        self._obstacles = self._offs = None
+
+    def _redo(self, lid: int, sel) -> None:
+        """重新算一條連線；路線真的變了才重畫舊位置與新位置（重畫大範圍會連帶重畫底下的便利貼）。"""
+        pair = self.board.links.get(lid)
+        old = self._rects.get(lid)
+        if pair is None:
+            self._routes.pop(lid, None)
+            self._drawn.pop(lid, None)
             if old is not None:
-                self.update(old)
-            seg = self._segment(lid, s, d)
-            if seg is not None:
-                r = self._seg_rect(seg[1], seg[2])
-                self._rects[lid] = r
-                self.update(r)
+                self.update(self._rects.pop(lid))
+            return
+        seg = self._segment(lid, pair[0], pair[1], sel)
+        sig = None if seg is None else (tuple((q.x(), q.y()) for q in seg[5]), seg[4])
+        if sig == self._drawn.get(lid, ()) and old is not None:
+            return
+        if old is not None:
+            self.update(old)
+        if seg is None:
+            self._rects.pop(lid, None)
+            self._drawn.pop(lid, None)
+            return
+        r = self._seg_rect(seg[5])
+        self._rects[lid] = r
+        self._drawn[lid] = sig
+        self.update(r)
+
+    def _settle_now(self) -> None:
+        """停下來了：把先用簡單路線、舊路線頂著的連線重新找好。每一輪最多 IDLE_BUDGET 秒，其餘下一輪再做。"""
+        if time.perf_counter() - self._last_move < self.BUSY:
+            self._settle.start()
+            return
+        b = self.board
+        sel = getattr(b, "selection", set())
+        stop = time.perf_counter() + self.IDLE_BUDGET
+        self._obstacles = self._offs = None
+        self._deadline = None
+        for lid in list(self._stale):
+            if time.perf_counter() > stop:
+                QTimer.singleShot(0, self._settle_now)
+                break
+            self._stale.discard(lid)
+            if lid in b.links:
+                self._dirty.add(lid)
+            self._redo(lid, sel)
+            self._dirty.discard(lid)
+        self._obstacles = self._offs = None
 
     def pending_moved(self) -> None:
         """連線模式：跟著游標的虛線只重畫舊範圍與新範圍。"""
@@ -246,18 +478,34 @@ class LinkLayer(QWidget):
         z = b.zoom
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
-        segs = sorted(self.segments(), key=lambda s: s[4])      # 強調的畫在最上面
         clip = e.rect()
+        full = clip.contains(self.rect())
         rects = {}
-        for lid, p1, p2, col, hot in segs:
-            r = self._seg_rect(p1, p2)
+        segs = []
+        sel = getattr(b, "selection", set())
+        self._obstacles = self._offs = None
+        self._start_budget()
+        for lid, (s, d) in b.links.items():
+            # 只重畫一小塊時，不在這塊、也不用重新找路的連線不用重算
+            old = self._rects.get(lid)
+            if not full and old is not None and lid not in self._dirty and not old.intersects(clip):
+                rects[lid] = old
+                continue
+            seg = self._segment(lid, s, d, sel)
+            if seg is not None:
+                segs.append(seg)
+        self._obstacles = self._offs = None
+        segs.sort(key=lambda s: s[4])      # 強調的畫在最上面
+        for lid, _p1, _p2, col, hot, pts in segs:
+            r = self._seg_rect(pts)
             rects[lid] = r
+            self._drawn[lid] = (tuple((q.x(), q.y()) for q in pts), hot)
             if not r.intersects(clip):
                 continue
             col = QColor(col)
             col.setAlpha(255 if hot else 225)
-            self._arrow(p, QPointF(p1.x() * z, p1.y() * z), QPointF(p2.x() * z, p2.y() * z), col,
-                        z * (1.35 if hot else 1.0), self._halo())
+            self._arrow(p, [QPointF(q.x() * z, q.y() * z) for q in pts], col,
+                        z * (1.35 if hot else 1.0), self._halo(), self.RADIUS * z)
         self._rects = rects
         src = b.link_end(b._link_from) if b._link_from is not None else None
         if src is not None:
@@ -269,32 +517,55 @@ class LinkLayer(QWidget):
         p.end()
 
     @staticmethod
-    def _arrow(p: QPainter, a: QPointF, b: QPointF, col: QColor, z: float, halo: QColor | None = None) -> None:
+    def _polyline(pts: list[QPointF], radius: float) -> QPainterPath:
+        """折線，轉角畫成小圓角。"""
+        path = QPainterPath(pts[0])
+        for k in range(1, len(pts) - 1):
+            a, c, n = pts[k - 1], pts[k], pts[k + 1]
+            l1 = math.hypot(c.x() - a.x(), c.y() - a.y())
+            l2 = math.hypot(n.x() - c.x(), n.y() - c.y())
+            r = min(radius, l1 / 2, l2 / 2)
+            if r < 0.5:
+                path.lineTo(c)
+                continue
+            path.lineTo(QPointF(c.x() - (c.x() - a.x()) / l1 * r, c.y() - (c.y() - a.y()) / l1 * r))
+            path.quadTo(c, QPointF(c.x() + (n.x() - c.x()) / l2 * r, c.y() + (n.y() - c.y()) / l2 * r))
+        path.lineTo(pts[-1])
+        return path
+
+    @classmethod
+    def _arrow(cls, p: QPainter, pts: list[QPointF], col: QColor, z: float,
+               halo: QColor | None = None, radius: float = 0.0) -> None:
+        a, b = pts[-2], pts[-1]
         length = math.hypot(b.x() - a.x(), b.y() - a.y())
         if length < 2:
             return
         ux, uy = (b.x() - a.x()) / length, (b.y() - a.y()) / length
-        head = min(11 * z, length * 0.45)
+        head = min(11 * z, length * (0.8 if len(pts) > 2 else 0.45))
         base = QPointF(b.x() - ux * head, b.y() - uy * head)
         nx, ny = -uy, ux
         w = head * 0.55
         tri = QPolygonF([b, QPointF(base.x() + nx * w, base.y() + ny * w),
                          QPointF(base.x() - nx * w, base.y() - ny * w)])
+        line = cls._polyline(pts[:-1] + [base], radius)
         dot = 3.2 * z
+        start = pts[0]
+        p.setBrush(Qt.BrushStyle.NoBrush)
         if halo is not None:
             hw = 2 * z + 3.5
             p.setPen(QPen(halo, hw, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+            p.drawPath(line)
             p.setBrush(halo)
-            p.drawLine(a, base)
             p.drawPolygon(tri)
-            p.drawEllipse(a, dot, dot)
-        p.setPen(QPen(col, 2 * z, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
-        p.drawLine(a, base)
+            p.drawEllipse(start, dot, dot)
+            p.setBrush(Qt.BrushStyle.NoBrush)
+        p.setPen(QPen(col, 2 * z, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+        p.drawPath(line)
         p.setPen(Qt.PenStyle.NoPen)
         p.setBrush(col)
         p.drawPolygon(tri)
         if halo is not None:
-            p.drawEllipse(a, dot, dot)        # 起點小圓點：看得出是從哪張連出去
+            p.drawEllipse(start, dot, dot)        # 起點小圓點：看得出是從哪張連出去
 
 
 class SelectBand(QWidget):
