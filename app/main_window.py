@@ -342,12 +342,12 @@ class MainWindow(QMainWindow):
         except sqlite3.Error:
             return
         mode = theme.resolve_mode("system")
-        if mode != theme.MODE:
+        if mode != theme.STYLE:
             self.board.apply_theme_mode(mode)
 
     def _on_theme_changed(self, _mode: str) -> None:
         self._search_icon.setPixmap(icons.pixmap("search", theme.TEXT_DIM, 15))
-        self.view.toast.show_message("已切換為淺色主題" if theme.MODE == "light" else "已切換為深色主題", msec=2000)
+        self.view.toast.show_message(f"已切換為{theme.STYLE_LABELS.get(theme.STYLE, '深色')}主題", msec=2000)
 
     # ================================================================== 設定
     def _restore_settings(self) -> None:

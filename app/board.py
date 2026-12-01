@@ -1944,6 +1944,8 @@ class Board(BoardFeatures, QWidget):
         theme_acts = {}
         pref = self.storage.get_setting("theme", "dark")
         for key, label in THEME_OPTIONS:
+            if key in ("light", "system"):
+                look.addSeparator()
             a = look.addAction(label)
             a.setCheckable(True)
             a.setChecked(pref == key)
@@ -3231,7 +3233,7 @@ class MiniMap(QWidget):
                        w.note.color, w.dimmed, w.isHidden()) for w in b.notes.values())
         groups = tuple((round(g.group.x), round(g.group.y), round(g.group.width), round(g.logical_rect().height()),
                         g.group.color) for g in b.groups.values())
-        return (self.width(), self.height(), self.devicePixelRatioF(), theme.MODE, round(b.zoom, 4),
+        return (self.width(), self.height(), self.devicePixelRatioF(), theme.STYLE, round(b.zoom, 4),
                 b.width(), b.height(), notes, groups)
 
     def invalidate(self) -> None:

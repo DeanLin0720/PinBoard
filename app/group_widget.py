@@ -331,7 +331,10 @@ class GroupWidget(QWidget):
         p.save()
         p.setClipPath(path)
         head = QColor(c["bd"])
-        head.setAlphaF(0.45 if self._area != "header" else 0.7)
+        if theme.STYLE == "contrast":       # 高對比的邊框是亮色：標題列只淡淡上色，白字才清楚
+            head.setAlphaF(0.2 if self._area != "header" else 0.32)
+        else:
+            head.setAlphaF(0.45 if self._area != "header" else 0.7)
         p.fillRect(QRectF(0, 0, w, HEADER_H), head)
         p.restore()
 

@@ -19,7 +19,11 @@ BOARD_DOT = "#3A3F49"
 LINK_COLOR = "#8AB8F5"
 TEXT_SOFT = "#C3C7CF"
 CODE_FG = "#F0C674"
-MODE = "dark"            # 目前實際使用的主題：dark / light
+MODE = "dark"            # 目前主題的明暗：dark / light（暖炭、午夜藍、高對比都屬於 dark）
+STYLE = "dark"           # 目前的顏色風格：dark / charcoal / midnight / contrast / light
+BORDER_W = 1.0           # 便利貼邊框粗細（高對比較粗）
+STYLES = [("dark", "深色"), ("charcoal", "暖炭"), ("midnight", "午夜藍"), ("contrast", "高對比"), ("light", "淺色")]
+STYLE_LABELS = dict(STYLES)
 
 FONT_FAMILIES = ["Inter", "Microsoft JhengHei UI", "Microsoft JhengHei", "Noto Sans TC", "sans-serif"]
 
@@ -93,11 +97,75 @@ _LIGHT_MAP = {k: _warm(v) for k, v in _LIGHT_MAP.items()}
 _LIGHT_MAP_UP = {k.upper(): v for k, v in _LIGHT_MAP.items()}
 
 
+# ---------------------------------------------------------------- 深色的其他風格
+# 深色樣式裡的中性灰（底色、邊框、文字）依風格換色調；有顏色的（強調色、便利貼）不動。
+def _rgb(c: str):
+    return tuple(int(c[i:i + 2], 16) for i in (1, 3, 5))
+
+
+def _hex(r: float, g: float, b: float) -> str:
+    return "#{:02X}{:02X}{:02X}".format(*(max(0, min(255, round(v))) for v in (r, g, b)))
+
+
+def _tone_charcoal(v: float):
+    """暖炭：偏暖的炭灰（少一點藍光）。"""
+    if v < 100:
+        return v + 5, v + 1.5, v - 4
+    if v < 180:
+        return v + 5, v, v - 9
+    return v + 3, v - 1, v - 11
+
+
+def _tone_midnight(v: float):
+    """午夜藍：藍灰底，稍微亮一點、對比柔和。"""
+    if v < 100:
+        n = v * 1.22 + 6
+        return n - 6, n, n + 13
+    if v < 180:
+        return v - 8, v - 1, v + 12
+    return v - 13, v - 6, v + 2
+
+
+def _tone_contrast(v: float):
+    """高對比：底色更黑、邊框與次要文字更亮、主要文字接近白。"""
+    if v < 40:
+        return (v * 0.4,) * 3
+    if v < 90:
+        n = v * 1.7
+        return n, n, n
+    if v < 180:
+        return (min(235, v * 1.35),) * 3
+    return (v + (255 - v) * 0.8,) * 3
+
+
+_TONES = {"charcoal": _tone_charcoal, "midnight": _tone_midnight, "contrast": _tone_contrast}
+_tone_cache: dict[tuple[str, str], str] = {}
+
+
+def _toned(color: str, style: str) -> str:
+    key = (style, color)
+    out = _tone_cache.get(key)
+    if out is None:
+        out = color
+        body, alpha = color[:7], color[7:]
+        if len(body) == 7 and body.startswith("#"):
+            try:
+                r, g, b = _rgb(body)
+            except ValueError:
+                r = g = b = None
+            if r is not None and max(r, g, b) - min(r, g, b) <= 14:
+                out = _hex(*_TONES[style]((r + g + b) / 3)) + alpha
+        _tone_cache[key] = out
+    return out
+
+
 def hx(color: str) -> str:
-    """把深色主題的色碼換成目前主題的色碼。"""
-    if MODE != "light":
+    """把深色主題的色碼換成目前主題（風格）的色碼。"""
+    if STYLE == "dark":
         return color
-    return _LIGHT_MAP_UP.get(color.upper(), color)
+    if MODE == "light":
+        return _LIGHT_MAP_UP.get(color.upper(), color)
+    return _toned(color, STYLE)
 
 
 def overlay(alpha: int) -> QColor:
@@ -123,31 +191,56 @@ def system_prefers_light() -> bool:
 
 
 def resolve_mode(pref: str | None) -> str:
-    """設定值（dark / light / system）→ 實際主題。"""
-    if pref == "light":
-        return "light"
+    """設定值（各風格 / system）→ 實際的顏色風格。"""
+    if pref in STYLE_LABELS:
+        return pref
     if pref == "system":
         return "light" if system_prefers_light() else "dark"
     return "dark"
 
 
+def _style_notes(style: str) -> dict[str, dict[str, str]]:
+    """各風格的便利貼色票。"""
+    if style == "light":
+        return _LIGHT_NOTES
+    if style == "contrast":
+        out = {}
+        for k, v in _DARK_NOTES.items():
+            ac = QColor(v["ac"]).lighter(118)
+            out[k] = {"bg": _mix(QColor("#0B0B0B"), ac, 0.1).name().upper(), "bd": ac.name().upper(),
+                      "ac": ac.name().upper(), "fg": _mix(QColor("#FFFFFF"), ac, 0.08).name().upper()}
+        return out
+    if style == "midnight":      # 底色往藍灰靠一點，和佈告欄搭配
+        base = QColor(_toned("#1A1C21", style))
+        return {k: {**v, "bg": _mix(base, QColor(v["ac"]), 0.12).name().upper()} for k, v in _DARK_NOTES.items()}
+    return _DARK_NOTES
+
+
 def set_mode(mode: str) -> None:
     """切換色票（模組層級的常數與 NOTE_COLORS 會就地更新）。"""
-    global MODE
-    MODE = "light" if mode == "light" else "dark"
-    consts = _LIGHT_CONST if MODE == "light" else _DARK_CONST
+    global MODE, STYLE, BORDER_W
+    STYLE = mode if mode in STYLE_LABELS else "dark"
+    MODE = "light" if STYLE == "light" else "dark"
+    if MODE == "light":
+        consts = _LIGHT_CONST
+    elif STYLE == "dark":
+        consts = _DARK_CONST
+    else:
+        consts = {k: _toned(v, STYLE) for k, v in _DARK_CONST.items()}
+        if STYLE == "contrast":
+            consts.update(BOARD_BG="#050505", BOARD_DOT="#5A5A5A", LINK_COLOR="#9CC8FF", CODE_FG="#FFD866")
     globals().update(consts)
-    src = _LIGHT_NOTES if MODE == "light" else _DARK_NOTES
-    for k, v in src.items():
+    BORDER_W = 1.6 if STYLE == "contrast" else 1.0
+    for k, v in _style_notes(STYLE).items():
         NOTE_COLORS[k] = dict(v)
     _qcolor_cache.clear()
 
 
 def _map_qss(qss: str) -> str:
-    if MODE != "light":
+    if STYLE == "dark":
         return qss
     import re
-    return re.sub(r"#[0-9A-Fa-f]{6}\b", lambda m: _LIGHT_MAP_UP.get(m.group(0).upper(), m.group(0)), qss)
+    return re.sub(r"#[0-9A-Fa-f]{6}\b", lambda m: hx(m.group(0)), qss)
 
 
 FONT_SCALE = 1.0       # 便利貼內文字體大小倍率（設定：外觀 → 字體大小）
@@ -178,9 +271,9 @@ def _custom_colors(hexcode: str) -> dict[str, QColor]:
         h, s, l, _ = ac.getHslF()
         if l < 0.45:                    # 太暗的顏色在深色底上看不清楚：調亮當強調色
             ac = QColor.fromHslF(h, s, 0.62)
-        base = QColor("#16181C")
+        base = QColor(hx("#16181C"))
         bg = _mix(base, ac, 0.13)
-        bd = _mix(base, ac, 0.28)
+        bd = ac if STYLE == "contrast" else _mix(base, ac, 0.28)
         fg = _mix(ac, QColor("#FFFFFF"), 0.72)
     return {"bg": bg, "bd": bd, "ac": ac, "fg": fg}
 
@@ -521,11 +614,11 @@ def _with_images(qss: str) -> str:
     side = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><path d="{d}" ' \
            'fill="none" stroke="{c}" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>'
     files = {
-        "%ARROW%": (f"arrow-{MODE}.svg", arrow.format(c=hx("#A3A8B2"))),
-        "%ARROW_DIM%": (f"arrow-dim-{MODE}.svg", arrow.format(c=hx("#5C616B"))),
-        "%CHECK%": (f"check-{MODE}.svg", check.format(c="#1A1A1A" if MODE != "light" else "#FFFFFF")),
-        "%PREV%": (f"prev-{MODE}.svg", side.format(c=hx("#E6E7EB"), d="M10 3.5 5.5 8 10 12.5")),
-        "%NEXT%": (f"next-{MODE}.svg", side.format(c=hx("#E6E7EB"), d="M6 3.5 10.5 8 6 12.5")),
+        "%ARROW%": (f"arrow-{STYLE}.svg", arrow.format(c=hx("#A3A8B2"))),
+        "%ARROW_DIM%": (f"arrow-dim-{STYLE}.svg", arrow.format(c=hx("#5C616B"))),
+        "%CHECK%": (f"check-{STYLE}.svg", check.format(c="#1A1A1A" if MODE != "light" else "#FFFFFF")),
+        "%PREV%": (f"prev-{STYLE}.svg", side.format(c=hx("#E6E7EB"), d="M10 3.5 5.5 8 10 12.5")),
+        "%NEXT%": (f"next-{STYLE}.svg", side.format(c=hx("#E6E7EB"), d="M6 3.5 10.5 8 6 12.5")),
     }
     from pathlib import Path
     for key, (name, svg) in files.items():

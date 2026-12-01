@@ -79,7 +79,7 @@ def main() -> int:
     except (TypeError, ValueError):
         pass
     pref = storage.get_setting("theme", "dark")
-    if theme.resolve_mode(pref) != theme.MODE:
+    if theme.resolve_mode(pref) != theme.STYLE:
         theme.apply_theme(app, theme.resolve_mode(pref))
     storage.purge_deleted(days=7)
     seed_samples(storage)

@@ -1011,9 +1011,10 @@ class NoteWidget(QWidget):
 
 
         # 卡片底與邊框
-        p.setPen(QPen(c["bd"], 1))
+        bw = theme.BORDER_W
+        p.setPen(QPen(c["bd"], bw))
         p.setBrush(c["bg"])
-        p.drawRoundedRect(QRectF(0.5, 0.5, w - 1, h - 1), RADIUS, RADIUS)
+        p.drawRoundedRect(QRectF(bw / 2, bw / 2, w - bw, h - bw), RADIUS, RADIUS)
         if self.merge_target:
             glow = QColor(c["ac"])
             glow.setAlphaF(0.12)
