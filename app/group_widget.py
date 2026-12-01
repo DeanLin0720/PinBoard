@@ -70,10 +70,11 @@ class GroupShadow(QGraphicsEffect):
             pad = self.blur + 2
             outer = box.adjusted(-pad, -pad, pad, pad).translated(0, self.offset)
             painter.save()
-            if g._tilt:
+            tilt = g._tilt or g._outer_tilt
+            if tilt:
                 ctr = box.center()
                 painter.translate(ctr)
-                painter.rotate(g._tilt)
+                painter.rotate(tilt)
                 painter.translate(-ctr)
             clip = QPainterPath()
             clip.setFillRule(Qt.FillRule.OddEvenFill)
@@ -155,6 +156,20 @@ class GroupWidget(QWidget):
         ox, oy = self._outer_off.x(), self._outer_off.y()
         self.setGeometry(round((g.x + ox - m) * z), round((g.y + oy - m) * z),
                          max(1, round((g.width + 2 * m) * z)), max(1, round((self.visual_height() + 2 * m) * z)))
+        self._links_dirty()
+
+    def _links_dirty(self) -> None:
+        layer = getattr(self.board, "link_layer", None)
+        if layer is not None and getattr(self.board, "links", None):
+            layer.note_moved(("g", self.group.id))     # 只重畫跟這個群組有關的連線
+
+    def showEvent(self, e):  # noqa: N802
+        super().showEvent(e)
+        self._links_dirty()
+
+    def hideEvent(self, e):  # noqa: N802
+        super().hideEvent(e)
+        self._links_dirty()
 
     # ---------------------------------------------------------------- 拖曳傾斜
     def _tilt_margin(self) -> float:
@@ -225,6 +240,15 @@ class GroupWidget(QWidget):
         self._outer_off = QPointF(off) if angle else QPointF()
         if not self._lifted:
             self._margin = self._tilt_margin() if angle else 0.0
+            # 跟著上層群組拿起來：子群組框也有陰影（放下後移除，平常不多花繪製成本）
+            eff = self.graphicsEffect()
+            if angle:
+                if not isinstance(eff, GroupShadow):
+                    eff = GroupShadow(self)
+                    self.setGraphicsEffect(eff)
+                eff.set_strength(0.8 * angle / DRAG_TILT)
+            elif isinstance(eff, GroupShadow):
+                self.setGraphicsEffect(None)
         self.apply_geometry()
         self.update()
 
@@ -379,6 +403,9 @@ class GroupWidget(QWidget):
 
     def mousePressEvent(self, e):  # noqa: N802
         area = self.area_at(e.position())
+        if e.button() == Qt.MouseButton.LeftButton and area and self.board.finish_link(self):
+            e.accept()      # 連線模式：點群組標題列完成連線
+            return
         if e.button() == Qt.MouseButton.LeftButton and area == "toggle":
             self.board.toggle_group(self)
             e.accept()
@@ -417,6 +444,9 @@ class GroupWidget(QWidget):
 
     def mouseDoubleClickEvent(self, e):  # noqa: N802
         area = self.area_at(e.position())
+        if e.button() == Qt.MouseButton.LeftButton and area and self.board.finish_link(self):
+            e.accept()      # 連線模式：點群組標題列完成連線
+            return
         if e.button() == Qt.MouseButton.LeftButton and area == "toggle":
             self.board.toggle_group(self)   # 快速連點箭頭也只是切換
             e.accept()

@@ -68,7 +68,9 @@ CREATE TABLE IF NOT EXISTS links (
     id          INTEGER PRIMARY KEY AUTOINCREMENT,
     src         INTEGER NOT NULL,
     dst         INTEGER NOT NULL,
-    created_at  TEXT NOT NULL
+    created_at  TEXT NOT NULL,
+    src_kind    TEXT NOT NULL DEFAULT 'n',   -- n = 便利貼、g = 群組
+    dst_kind    TEXT NOT NULL DEFAULT 'n'
 );
 
 CREATE TABLE IF NOT EXISTS note_history (
@@ -187,6 +189,13 @@ class Storage:
         self.db_path = self.data_dir / "pinboard.db"
         self.conn = sqlite3.connect(self.db_path)
         self.conn.row_factory = sqlite3.Row
+        # WAL：每次存檔不必整個寫回磁碟（拖曳、放開時快很多）；停電最多少掉最後幾筆，不會損壞資料檔。
+        # 正常關閉時會併回 pinboard.db；不支援 WAL 的磁碟（例如部分網路磁碟）維持原本的模式。
+        try:
+            if self.conn.execute("PRAGMA journal_mode=WAL").fetchone()[0].lower() == "wal":
+                self.conn.execute("PRAGMA synchronous=NORMAL")
+        except sqlite3.DatabaseError:
+            pass
         self.conn.executescript(SCHEMA)
         self._migrate()
         self.conn.commit()
@@ -251,8 +260,17 @@ class Storage:
             self.conn.execute("ALTER TABLE groups ADD COLUMN parent_id INTEGER")
         if "hidden_ids" not in cols:
             self.conn.execute("ALTER TABLE groups ADD COLUMN hidden_ids TEXT NOT NULL DEFAULT ''")
+        cols = {r[1] for r in self.conn.execute("PRAGMA table_info(links)")}
+        for name in ("src_kind", "dst_kind"):
+            if name not in cols:
+                self.conn.execute(f"ALTER TABLE links ADD COLUMN {name} TEXT NOT NULL DEFAULT 'n'")
 
     def close(self) -> None:
+        try:
+            self.conn.commit()
+            self.conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")   # 全部併回 pinboard.db，資料夾可直接複製
+        except sqlite3.Error:
+            pass
         self.conn.close()
 
     # ------------------------------------------------------------ notes
@@ -376,6 +394,7 @@ class Storage:
         """清除 deleted = 1 且超過 days 天的資料，連同不再被使用的圖片檔。"""
         cutoff = (datetime.now() - timedelta(days=days)).isoformat(timespec="seconds")
         self.conn.execute("DELETE FROM groups WHERE deleted = 1 AND updated_at < ?", (cutoff,))
+        self._clean_links()
         self.conn.commit()
         rows = self.conn.execute(
             "SELECT id, image_path FROM notes WHERE deleted = 1 AND updated_at < ?", (cutoff,)
@@ -383,8 +402,7 @@ class Storage:
         if not rows:
             return 0
         self.conn.executemany("DELETE FROM notes WHERE id = ?", [(r["id"],) for r in rows])
-        self.conn.execute("DELETE FROM links WHERE src NOT IN (SELECT id FROM notes)"
-                          " OR dst NOT IN (SELECT id FROM notes)")
+        self._clean_links()
         self.conn.execute("DELETE FROM note_history WHERE note_id NOT IN (SELECT id FROM notes)")
         self.conn.commit()
         for r in rows:
@@ -400,7 +418,8 @@ class Storage:
     def drop_note(self, note_id: int) -> None:
         """直接刪除一筆便利貼（轉換舊分區標題用，不進垃圾桶）。"""
         self.conn.execute("DELETE FROM notes WHERE id = ?", (note_id,))
-        self.conn.execute("DELETE FROM links WHERE src = ? OR dst = ?", (note_id, note_id))
+        self.conn.execute("DELETE FROM links WHERE (src_kind = 'n' AND src = ?) OR (dst_kind = 'n' AND dst = ?)",
+                          (note_id, note_id))
         self.conn.execute("DELETE FROM note_history WHERE note_id = ?", (note_id,))
         self.conn.commit()
 
@@ -503,38 +522,54 @@ class Storage:
             if r["image_name"]:
                 self.remove_image_if_unused(r["image_name"])
 
-    # ------------------------------------------------------------ links（便利貼之間的連線）
-    def all_links(self) -> list[tuple[int, int, int]]:
-        """目前佈告欄的連線 (id, src, dst)；兩端都要是還在面板上的便利貼。"""
-        rows = self.conn.execute(
-            "SELECT l.id, l.src, l.dst FROM links l JOIN notes a ON a.id = l.src JOIN notes b ON b.id = l.dst"
-            " WHERE a.board_id = ? AND b.board_id = ? ORDER BY l.id", (self.board_id, self.board_id)).fetchall()
-        return [(r[0], r[1], r[2]) for r in rows]
+    # ------------------------------------------------------------ links（便利貼、群組之間的連線）
+    # 端點：便利貼是 id（int），群組是 ("g", id)。
+    @staticmethod
+    def _end(kind: str, i: int):
+        return ("g", i) if kind == "g" else i
 
-    def add_link(self, src: int, dst: int) -> int | None:
+    @staticmethod
+    def _kind(end) -> tuple[str, int]:
+        return ("g", end[1]) if isinstance(end, tuple) else ("n", end)
+
+    def _clean_links(self) -> None:
+        """刪掉端點已經不存在（便利貼或群組被永久刪除）的連線。"""
+        self.conn.execute(
+            "DELETE FROM links WHERE (src_kind = 'n' AND src NOT IN (SELECT id FROM notes))"
+            " OR (dst_kind = 'n' AND dst NOT IN (SELECT id FROM notes))"
+            " OR (src_kind = 'g' AND src NOT IN (SELECT id FROM groups))"
+            " OR (dst_kind = 'g' AND dst NOT IN (SELECT id FROM groups))")
+
+    def all_links(self) -> list[tuple[int, object, object]]:
+        """目前佈告欄的連線 (id, 起點, 終點)；兩端都要在這個佈告欄上（群組要還沒刪除）。"""
+        rows = self.conn.execute(
+            "SELECT l.id, l.src_kind, l.src, l.dst_kind, l.dst FROM links l"
+            " LEFT JOIN notes na ON l.src_kind = 'n' AND na.id = l.src"
+            " LEFT JOIN groups ga ON l.src_kind = 'g' AND ga.id = l.src AND ga.deleted = 0"
+            " LEFT JOIN notes nb ON l.dst_kind = 'n' AND nb.id = l.dst"
+            " LEFT JOIN groups gb ON l.dst_kind = 'g' AND gb.id = l.dst AND gb.deleted = 0"
+            " WHERE COALESCE(na.board_id, ga.board_id) = ? AND COALESCE(nb.board_id, gb.board_id) = ?"
+            " ORDER BY l.id", (self.board_id, self.board_id)).fetchall()
+        return [(r[0], self._end(r[1], r[2]), self._end(r[3], r[4])) for r in rows]
+
+    def add_link(self, src, dst) -> int | None:
         if src == dst:
             return None
-        row = self.conn.execute("SELECT id FROM links WHERE (src = ? AND dst = ?) OR (src = ? AND dst = ?)",
-                                (src, dst, dst, src)).fetchone()
+        (sk, si), (dk, di) = self._kind(src), self._kind(dst)
+        row = self.conn.execute(
+            "SELECT id FROM links WHERE (src_kind = ? AND src = ? AND dst_kind = ? AND dst = ?)"
+            " OR (src_kind = ? AND src = ? AND dst_kind = ? AND dst = ?)",
+            (sk, si, dk, di, dk, di, sk, si)).fetchone()
         if row:
             return None
-        cur = self.conn.execute("INSERT INTO links (src, dst, created_at) VALUES (?, ?, ?)", (src, dst, now_iso()))
+        cur = self.conn.execute("INSERT INTO links (src_kind, src, dst_kind, dst, created_at) VALUES (?, ?, ?, ?, ?)",
+                                (sk, si, dk, di, now_iso()))
         self.conn.commit()
         return cur.lastrowid
 
     def remove_link(self, link_id: int) -> None:
         self.conn.execute("DELETE FROM links WHERE id = ?", (link_id,))
         self.conn.commit()
-
-    def remove_links_of(self, note_ids: Iterable[int]) -> list[tuple[int, int]]:
-        ids = list(note_ids)
-        if not ids:
-            return []
-        q = ",".join("?" * len(ids))
-        rows = self.conn.execute(f"SELECT src, dst FROM links WHERE src IN ({q}) OR dst IN ({q})", ids + ids).fetchall()
-        self.conn.execute(f"DELETE FROM links WHERE src IN ({q}) OR dst IN ({q})", ids + ids)
-        self.conn.commit()
-        return [(r[0], r[1]) for r in rows]
 
     # ------------------------------------------------------------ backups
     @property
@@ -664,8 +699,7 @@ class Storage:
         self.conn.execute("DELETE FROM notes WHERE board_id = ?", (board_id,))
         self.conn.execute("DELETE FROM groups WHERE board_id = ?", (board_id,))
         self.conn.execute("DELETE FROM boards WHERE id = ?", (board_id,))
-        self.conn.execute("DELETE FROM links WHERE src NOT IN (SELECT id FROM notes)"
-                          " OR dst NOT IN (SELECT id FROM notes)")
+        self._clean_links()
         self.conn.execute("DELETE FROM note_history WHERE note_id NOT IN (SELECT id FROM notes)")
         self.conn.commit()
         for r in rows:

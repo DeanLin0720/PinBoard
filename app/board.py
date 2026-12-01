@@ -108,6 +108,11 @@ class Board(BoardFeatures, QWidget):
         self._anim.setEndValue(1.0)
         self._anim.valueChanged.connect(self._on_plan_anim)
         self._anim.finished.connect(self._finish_anim)
+        # 群組裡把便利貼疊到另一張上停一下：建立子群組
+        self._dwell = QTimer(self)
+        self._dwell.setSingleShot(True)
+        self._dwell.setInterval(500)
+        self._dwell.timeout.connect(self._drag_dwell)
         # 切回程式時重新檢查檔案便利貼（檔案可能在外部被移動或刪除）
         QApplication.instance().applicationStateChanged.connect(self._on_app_state)
         self.setAcceptDrops(True)
@@ -139,6 +144,7 @@ class Board(BoardFeatures, QWidget):
         """移除畫面上所有便利貼與群組（切換佈告欄用）。"""
         self._finish_anim()
         self.stop_edge_scroll()
+        self._dwell.stop()
         self._drag = None
         self._gdrag = None
         self._show_merge_hint(None)
@@ -393,7 +399,12 @@ class Board(BoardFeatures, QWidget):
             self.select_group(None)
 
     def select_group(self, gid: int | None) -> None:
+        old = getattr(self, "selected_group", None)
         self.selected_group = gid if gid in self.groups else None
+        if old != self.selected_group and getattr(self, "links", None):
+            for i in (old, self.selected_group):     # 選取的群組，連線會加粗
+                if i is not None:
+                    self.link_layer.note_moved(("g", i))
         for i, g in self.groups.items():
             g.set_selected(i == self.selected_group)
 
@@ -492,6 +503,9 @@ class Board(BoardFeatures, QWidget):
             "bases": {gid: g.full_rect() for gid, g in self.groups.items() if not g.collapsed},
             "touched": set(),
             "preview_sig": None,
+            "orig": {i: (o.note.x, o.note.y) for i, o in self.notes.items()},
+            "cursor": QPointF(self.mapFromGlobal(e.globalPosition())),
+            "sub_merge": None,
         }
 
     def note_drag_move(self, w: NoteWidget, e) -> None:
@@ -544,14 +558,64 @@ class Board(BoardFeatures, QWidget):
             if merge is not None:
                 merge.set_merge_target(True)
             d["merge"] = merge
+        d["cursor"] = cur
+        sub = d.get("sub_merge")
+        if sub is not None:
+            if (cur - d["sub_anchor"]).manhattanLength() <= 8:
+                # 停在目標上：維持「建立子群組」狀態，其他便利貼不讓位
+                self._show_merge_hint(cur, text=f"放開以建立子群組（{len(d['items']) + 1} 張）")
+                self.update_extent(grow_only=True)
+                return
+            sub.set_merge_target(False)          # 移開了：回到一般拖曳
+            d["sub_merge"] = None
+            d["preview_sig"] = None
         self._show_merge_hint(cur if merge is not None else None, len(d["items"]) + 1)
-        self._preview_layout(d, target if target is not None and not target.collapsed else None)
+        live = target if target is not None and not target.collapsed else None
+        self._preview_layout(d, live)
+        if live is not None:
+            self._dwell.start()
+        else:
+            self._dwell.stop()
         self.update_extent(grow_only=True)
         self.edge_scroll(e.globalPosition(),
                          lambda g, d=d: self._drag is d and self.note_drag_move(w, _PosEvent(g, self)) is None)
 
+    def _drag_dwell(self) -> None:
+        """群組裡拖曳時停住：游標下原本是另一張便利貼的話，其他便利貼回到原位，放開就和它建立子群組。"""
+        d = self._drag
+        if not d or d.get("pinned") or not d.get("moved") or d.get("sub_merge") is not None \
+                or d.get("merge") is not None:
+            return
+        p = self.to_logical(d["cursor"])
+        cand = owner = None
+        for gid, ids in d["members"].items():
+            g = self.groups.get(gid)
+            if g is None or g.collapsed or self._group_hidden(g) or self.parent_of(g) is not None:
+                continue                         # 只有一層：子群組裡不能再建立子群組
+            for i in ids:
+                o = self.notes.get(i)
+                if o is None or o.isHidden() or o.note.pinned or i not in d["orig"]:
+                    continue
+                ox, oy = d["orig"][i]
+                if QRectF(ox, oy, o.note.width, o.logical_h).contains(p):
+                    cand, owner = o, g
+        if cand is None:
+            return
+        self._finish_anim()
+        note_pos = {i: pos for i, pos in d["orig"].items() if i not in d["items"] and i in self.notes}
+        group_rects = {gid: d["bases"][gid] for gid in d["touched"] if gid in self.groups and gid in d["bases"]}
+        self._apply_plan(note_pos, group_rects, persist=False)
+        d["preview_sig"] = None
+        d["sub_merge"], d["sub_owner"], d["sub_anchor"] = cand, owner, QPointF(d["cursor"])
+        cand.set_merge_target(True)
+        self._show_merge_hint(d["cursor"], text=f"放開以建立子群組（{len(d['items']) + 1} 張）")
+        for nid in d["items"]:
+            if nid in self.notes:
+                self.notes[nid].raise_()
+
     def note_release(self, w: NoteWidget, e) -> None:
         self.stop_edge_scroll()
+        self._dwell.stop()
         d, self._drag = self._drag, None
         w.setCursor(Qt.CursorShape.OpenHandCursor)
         for g in self.groups.values():
@@ -563,6 +627,12 @@ class Board(BoardFeatures, QWidget):
             self._persist_preview(d)
         src_gs = [self.groups[gid] for gid in d.get("touched", ())
                   if gid in self.groups and not self.groups[gid].collapsed]
+        sub = d.get("sub_merge")
+        if sub is not None:
+            sub.set_merge_target(False)
+            if d["moved"] and sub.note.id in self.notes and d["sub_owner"].group.id in self.groups:
+                self._merge_into_subgroup(d, sub, d["sub_owner"])
+                return
         merge = d.get("merge")
         if merge is not None:
             merge.set_merge_target(False)
@@ -706,6 +776,43 @@ class Board(BoardFeatures, QWidget):
         self.settle(first=[("g", g.group.id)])
         self.set_selection(set())
         self.select_group(g.group.id)
+
+    def _merge_into_subgroup(self, d: dict, target: NoteWidget, t: GroupWidget) -> None:
+        """群組裡把拖曳中的便利貼和目標便利貼放進一個新的子群組。"""
+        self._finish_anim()
+        snapshot = self._snapshot()
+        for i, pos in d["items"].items():
+            snapshot["notes"][i] = pos            # 復原時回到拖曳前的位置
+        dragged = sorted((self.notes[i] for i in d["items"] if i in self.notes), key=lambda w: (w.note.y, w.note.x))
+        moved_ids = {nw.note.id for nw in dragged}
+        members = {gid: set(ids) - moved_ids for gid, ids in d["members"].items()}
+        tid = t.group.id
+        members.setdefault(tid, set()).discard(target.note.id)
+        x, y = target.note.x, target.note.y + target.logical_h + ARRANGE_GAP
+        for nw in dragged:                        # 排在目標下方
+            nw.set_dragging(False)
+            nw.note.x, nw.note.y = x, y
+            nw.apply_geometry()
+            y += nw.logical_h + ARRANGE_GAP
+        self.storage.update_positions([(nw.note.id, nw.note.x, nw.note.y) for nw in dragged])
+        tr = target.logical_rect()
+        name = self._next_group_name()
+        group = self.storage.add_group(
+            name=name, color=target.note.color, x=tr.x() - GROUP_PAD, y=tr.y() - GROUP_HEADER - GROUP_PAD / 2,
+            width=max(GROUP_MIN_W, max([tr.width()] + [nw.note.width for nw in dragged]) + 2 * GROUP_PAD),
+            height=max(GROUP_MIN_H, y - ARRANGE_GAP + GROUP_PAD - (tr.y() - GROUP_HEADER - GROUP_PAD / 2)),
+            parent_id=tid)
+        self._make_group(group)
+        self._lower_groups()
+        members[group.id] = {target.note.id} | {nw.note.id for nw in dragged}
+        gids = {tid} | set(d.get("src_groups", ())) | set(d.get("touched", ()))
+        gs = [self.groups[g] for g in gids if g in self.groups and not self.groups[g].collapsed]
+        self.relayout_groups(gs, members=members)
+        self._undo.append({"kind": "arrange", "snapshot": snapshot, "created": [group.id],
+                           "text": "已復原：移除新增的子群組"})
+        self.set_selection(set())
+        self.select_group(group.id)
+        self.undoable.emit(f"已在「{t.group.name or '群組'}」裡建立子群組「{name}」（{len(members[group.id])} 張）")
 
     # ---------------------------------------------------------------- 自動排列與防重疊
     def _plan_group_layout(self, g: GroupWidget, ws: list[NoteWidget], cols: int | None = None,
@@ -1101,9 +1208,13 @@ class Board(BoardFeatures, QWidget):
                     and not any(k.contains(self.notes[i].logical_rect().center()) for k in kids)]
         if self._group_hidden(g):
             return []
-        return [w for w in self.notes.values()
-                if not self._is_collapsed_hidden(w.note.id)
-                and self._group_at(w.logical_rect().center()) is g]
+        r = g.logical_rect()
+        out = []
+        for w in self.notes.values():          # 先用自己的範圍篩，只有落在裡面的才判斷是不是被子群組蓋住
+            c = w.logical_rect().center()
+            if r.contains(c) and not self._is_collapsed_hidden(w.note.id) and self._group_at(c) is g:
+                out.append(w)
+        return out
 
     def refresh_group_counts(self) -> None:
         counts = {gid: 0 for gid in self.groups}
@@ -2649,9 +2760,7 @@ class Board(BoardFeatures, QWidget):
             link_items.append(("連線到…（再點另一張）", None, ("start", None)))
         mine = [] if multi else self.links_of(w.note.id)
         for lid, other in mine:
-            o = self.notes[other].note
-            name = (o.title or (o.body.split("\n")[0] if o.body else "") or "便利貼")[:30]
-            link_items.append((f"移除與「{name}」的連線", "x", ("remove", lid)))
+            link_items.append((f"移除與{self.link_name(other)}的連線", "x", ("remove", lid)))
         if multi and any(self.links_of(t.note.id) for t in targets):
             link_items.append(("移除這些便利貼的所有連線", "x", ("remove_all", None)))
         link_acts = {}
@@ -2872,6 +2981,16 @@ class Board(BoardFeatures, QWidget):
         else:
             act_out = menu.addAction(icons.icon("layout", dim), f"移出「{parent.group.name or '群組'}」")
         menu.addSeparator()
+        link_acts = {}
+        lm = theme.dark_menu(menu, "連線")
+        lm.setIcon(icons.icon("link-arrow", dim))
+        link_acts[lm.addAction("連線到…（再點便利貼或群組標題）")] = ("start", None)
+        mine = self.links_of(("g", g.group.id))
+        if mine:
+            lm.addSeparator()
+        for lid, other in mine:
+            link_acts[lm.addAction(icons.icon("x", dim), f"移除與{self.link_name(other)}的連線")] = ("remove", lid)
+        menu.addMenu(lm)
         act_select = menu.addAction(icons.icon("group", dim), "選取群組內便利貼")
         act_gmd = menu.addAction(icons.icon("copy", dim), "複製成 Markdown")
         menu.addSeparator()
@@ -2900,6 +3019,12 @@ class Board(BoardFeatures, QWidget):
             self.sort_group(g, sort_acts[chosen])
         elif chosen is act_gmd:
             self.copy_group_markdown(g)
+        elif chosen in link_acts:
+            kind, lid = link_acts[chosen]
+            if kind == "start":
+                self.start_link(g)
+            else:
+                self.remove_link(lid)
         elif chosen is act_select:
             self.set_selection({w.note.id for w in self.all_members(g) if not w.isHidden()})
         elif chosen is act_remove:

@@ -170,16 +170,20 @@ class LinkLayer(QWidget):
 
     def _segment(self, lid: int, s: int, d: int, sel=()):
         b = self.board
-        a, c = b.notes.get(s), b.notes.get(d)
-        if a is None or c is None or a.isHidden() or c.isHidden():
+        a, c = b.link_end(s), b.link_end(d)
+        if a is None or c is None:
             return None
         ra, rc = a.logical_rect(), c.logical_rect()
-        if ra.intersects(rc):
+        if ra.contains(rc) or rc.contains(ra):      # 便利貼連到自己所在的群組：看不出方向，不畫
+            return None
+        if ra.intersects(rc) and not (isinstance(s, tuple) or isinstance(d, tuple)):
             return None
         k = self.INSET
         p1 = _edge_point(ra.adjusted(k, k, -k, -k), rc.center())
         p2 = _edge_point(rc.adjusted(k / 2, k / 2, -k / 2, -k / 2), ra.center())
-        return (lid, p1, p2, theme.note_colors(a.note.color)["ac"], s in sel or d in sel)
+        sg = getattr(b, "selected_group", None)
+        hot = s in sel or d in sel or (sg is not None and ("g", sg) in (s, d))
+        return (lid, p1, p2, theme.note_colors(b.link_color(s))["ac"], hot)
 
     def segments(self):
         """[(連線 id, 起點, 終點, 顏色, 是否強調)]，邏輯座標。"""
@@ -217,7 +221,7 @@ class LinkLayer(QWidget):
     def pending_moved(self) -> None:
         """連線模式：跟著游標的虛線只重畫舊範圍與新範圍。"""
         b = self.board
-        src = b.notes.get(b._link_from) if b._link_from is not None else None
+        src = b.link_end(b._link_from) if b._link_from is not None else None
         if not self._pending_rect.isNull():
             self.update(self._pending_rect)
         if src is None:
@@ -254,11 +258,11 @@ class LinkLayer(QWidget):
             self._arrow(p, QPointF(p1.x() * z, p1.y() * z), QPointF(p2.x() * z, p2.y() * z), col,
                         z * (1.35 if hot else 1.0), self._halo())
         self._rects = rects
-        src = b.notes.get(b._link_from) if b._link_from is not None else None
+        src = b.link_end(b._link_from) if b._link_from is not None else None
         if src is not None:
             cur = QPointF(self.mapFromGlobal(QCursor.pos()))
             c = src.logical_rect().center()
-            col = QColor(theme.note_colors(src.note.color)["ac"])
+            col = QColor(theme.note_colors(b.link_color(b._link_from))["ac"])
             p.setPen(QPen(col, 2 * z, Qt.PenStyle.DashLine, Qt.PenCapStyle.RoundCap))
             p.drawLine(QPointF(c.x() * z, c.y() * z), cur)
         p.end()
@@ -332,7 +336,7 @@ class BoardFeatures:
     def _init_features(self) -> None:
         from .ocr import OcrRunner
         self.links: dict[int, tuple[int, int]] = {}
-        self._link_from: int | None = None
+        self._link_from = None          # 連線模式的起點：便利貼 id 或 ("g", 群組 id)
         self._band: dict | None = None
         self._resize: dict | None = None
         self.link_layer = LinkLayer(self)
@@ -789,11 +793,40 @@ class BoardFeatures:
         self.link_layer.setGeometry(0, 0, self.width(), self.height())
         self.link_layer.update()
 
+    # 連線的端點：便利貼是 id（int），群組是 ("g", 群組 id)
+    @staticmethod
+    def link_key(w):
+        return ("g", w.group.id) if hasattr(w, "group") else w.note.id
+
+    def link_end(self, key):
+        """端點目前畫得出來的元件（隱藏、不存在回傳 None）。"""
+        w = self.groups.get(key[1]) if isinstance(key, tuple) else self.notes.get(key)
+        return None if w is None or w.isHidden() else w
+
+    def link_color(self, key) -> str:
+        w = self.groups.get(key[1]) if isinstance(key, tuple) else self.notes.get(key)
+        if w is None:
+            return "gray"
+        return w.group.color if isinstance(key, tuple) else w.note.color
+
+    def link_name(self, key) -> str:
+        if isinstance(key, tuple):
+            g = self.groups.get(key[1])
+            return f"群組「{(g.group.name or '群組')[:30]}」" if g else "群組"
+        w = self.notes.get(key)
+        if w is None:
+            return "便利貼"
+        o = w.note
+        return "「" + (o.title or (o.body.split("\n")[0] if o.body else "") or "便利貼")[:30] + "」"
+
+    def _link_exists(self, key) -> bool:
+        return (key[1] in self.groups) if isinstance(key, tuple) else (key in self.notes)
+
     def start_link(self, w) -> None:
-        self._link_from = w.note.id
+        self._link_from = self.link_key(w)
         self.setCursor(Qt.CursorShape.CrossCursor)
         self._link_timer.start()
-        self.message.emit("點另一張便利貼來建立連線（Esc 或點空白處取消）")
+        self.message.emit("點另一張便利貼或群組標題來建立連線（Esc 或點空白處取消）")
 
     def cancel_link(self) -> bool:
         if self._link_from is None:
@@ -808,33 +841,37 @@ class BoardFeatures:
         return True
 
     def finish_link(self, w) -> bool:
-        """連線模式中按下便利貼：建立連線。回傳 True 表示已處理（不要開始拖曳）。"""
+        """連線模式中按下便利貼或群組：建立連線。回傳 True 表示已處理（不要開始拖曳）。"""
         if self._link_from is None:
             return False
         src = self._link_from
         self.cancel_link()
-        if src == w.note.id or src not in self.notes:
+        dst = self.link_key(w)
+        if src == dst or not self._link_exists(src):
             self.message.emit("已取消連線")
             return True
-        self.link_notes(self.notes[src], w)
+        self.link_keys(src, dst)
         return True
 
     def link_notes(self, a, b) -> None:
-        lid = self.storage.add_link(a.note.id, b.note.id)
-        if lid is None:
-            self.message.emit("這兩張便利貼已經連線了")
-            return
-        self.links[lid] = (a.note.id, b.note.id)
-        self.link_layer.update()
-        self.message.emit("已建立連線（右鍵便利貼 →「連線」可移除）")
+        self.link_keys(self.link_key(a), self.link_key(b))
 
-    def links_of(self, nid: int) -> list[tuple[int, int]]:
-        """[(連線 id, 另一端的便利貼 id)]"""
+    def link_keys(self, a, b) -> None:
+        lid = self.storage.add_link(a, b)
+        if lid is None:
+            self.message.emit("這兩個已經連線了")
+            return
+        self.links[lid] = (a, b)
+        self.link_layer.update()
+        self.message.emit("已建立連線（右鍵 →「連線」可移除）")
+
+    def links_of(self, key) -> list[tuple[int, object]]:
+        """[(連線 id, 另一端)]；key 是便利貼 id 或 ("g", 群組 id)。"""
         out = []
         for lid, (s, d) in self.links.items():
-            if s == nid and d in self.notes:
+            if s == key and self._link_exists(d):
                 out.append((lid, d))
-            elif d == nid and s in self.notes:
+            elif d == key and self._link_exists(s):
                 out.append((lid, s))
         return out
 
@@ -845,7 +882,7 @@ class BoardFeatures:
         self.message.emit("已移除連線")
 
     def remove_links_of(self, ws) -> None:
-        ids = {w.note.id for w in ws}
+        ids = {self.link_key(w) for w in ws}
         gone = [lid for lid, (s, d) in self.links.items() if s in ids or d in ids]
         for lid in gone:
             self.storage.remove_link(lid)
