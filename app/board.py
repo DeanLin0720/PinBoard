@@ -8,7 +8,7 @@ from types import SimpleNamespace
 
 from PySide6.QtCore import (QEasingCurve, QMimeData, QPoint, QPointF, QRect, QRectF, QSize, Qt, QTimer, QUrl,
                             QVariantAnimation, Signal)
-from PySide6.QtGui import QBrush, QColor, QDesktopServices, QImage, QPainter, QPen, QPixmap
+from PySide6.QtGui import QBrush, QColor, QDesktopServices, QImage, QPainter, QPen, QPixmap, QTransform
 from PySide6.QtWidgets import (QApplication, QButtonGroup, QDialog, QFileDialog, QFrame,
                                QHBoxLayout, QLabel, QPushButton, QScrollArea, QSizePolicy,
                                QWidget)
@@ -31,6 +31,20 @@ from .storage import Storage
 ZOOM_MIN = 0.5
 ZOOM_MAX = 2.0
 DOT_SPACING = 22.0
+GRID_OFF = DOT_SPACING / 2   # 點陣的點在每格正中間：邏輯座標 22k + 11
+
+
+def snap_value(v: float) -> float:
+    """最近的格點座標。"""
+    return round((v - GRID_OFF) / DOT_SPACING) * DOT_SPACING + GRID_OFF
+
+
+def _snap_up(v: float) -> float:
+    return math.ceil((v - GRID_OFF) / DOT_SPACING - 1e-6) * DOT_SPACING + GRID_OFF
+
+
+def _snap_down(v: float) -> float:
+    return math.floor((v - GRID_OFF) / DOT_SPACING + 1e-6) * DOT_SPACING + GRID_OFF
 EXTENT_MARGIN = 24.0      # 內容右下方保留的空白
 SPAWN_OFFSET = 24.0
 UNDO_LIMIT = 50  # 至少保留最近 20 筆刪除紀錄
@@ -121,6 +135,7 @@ class Board(BoardFeatures, QWidget):
         self.setAutoFillBackground(False)
         self.setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent, True)
         self.setMouseTracking(True)      # 滑過連線時顯示可拖曳的把手
+        self.snap_grid = bool(self.storage.get_setting("snap_grid", True))   # 拖曳時吸附格點
         self._init_features()
 
     # ================================================================== 載入
@@ -262,7 +277,11 @@ class Board(BoardFeatures, QWidget):
             tp.end()
             self._dot_tile, self._dot_key = tile, key
         p.setBrushOrigin(0, 0)
-        p.fillRect(r, QBrush(tile))
+        brush = QBrush(tile)
+        k = spacing * dpr / n
+        if abs(k - 1) > 1e-4:
+            brush.setTransform(QTransform.fromScale(k, k))
+        p.fillRect(r, brush)
 
     # ================================================================== 尺寸與縮放
     def update_extent(self, grow_only: bool = False) -> None:
@@ -539,6 +558,9 @@ class Board(BoardFeatures, QWidget):
         dx = delta.x() / self.zoom
         dy = delta.y() / self.zoom
         # 位置不可小於 (0, 0)
+        if self.snap_active() and w.note.id in d["items"]:
+            ax, ay = d["items"][w.note.id]           # 抓住的那張左上角對齊格點，其他一起移動
+            dx, dy = snap_value(ax + dx) - ax, snap_value(ay + dy) - ay
         dx = max(dx, -min(x for x, _ in d["items"].values()))
         dy = max(dy, -min(y for _, y in d["items"].values()))
         for i, (x0, y0) in d["items"].items():
@@ -1009,14 +1031,18 @@ class Board(BoardFeatures, QWidget):
             self.relayout_groups([g])
 
     @staticmethod
-    def _free_spot(r: QRectF, placed: list[QRectF]) -> QPointF:
-        """找離 r 最近、不與 placed 重疊（保留間距）的位置。"""
+    def _free_spot(r: QRectF, placed: list[QRectF], snap: bool = False) -> QPointF:
+        """找離 r 最近、不與 placed 重疊（保留間距）的位置。snap：讓開的位置對齊格點。"""
         gap = ARRANGE_GAP
         w, h = r.width(), r.height()
         xs, ys = {r.x()}, {r.y()}
         for p in placed:
-            xs.update((p.right() + gap, p.left() - gap - w))
-            ys.update((p.bottom() + gap, p.top() - gap - h))
+            if snap:
+                xs.update((_snap_up(p.right() + gap), _snap_down(p.left() - gap - w)))
+                ys.update((_snap_up(p.bottom() + gap), _snap_down(p.top() - gap - h)))
+            else:
+                xs.update((p.right() + gap, p.left() - gap - w))
+                ys.update((p.bottom() + gap, p.top() - gap - h))
         cands = sorted(((x - r.x()) ** 2 + (y - r.y()) ** 2, x, y)
                        for x in xs for y in ys if x >= 0 and y >= 0)
         pad = gap - 0.5
@@ -1025,6 +1051,15 @@ class Board(BoardFeatures, QWidget):
             if not any(q.intersects(p) for p in placed):
                 return QPointF(x, y)
         return QPointF(max(p.right() for p in placed) + gap, r.y())
+
+    def snap_active(self) -> bool:
+        """拖曳時是否吸附格點：開啟「吸附格點」且沒有按住 Alt。"""
+        return self.snap_grid and not (QApplication.keyboardModifiers() & Qt.KeyboardModifier.AltModifier)
+
+    def set_snap_grid(self, on: bool) -> None:
+        self.snap_grid = bool(on)
+        self.storage.set_setting("snap_grid", self.snap_grid)
+        self.message.emit("拖曳時會吸附格點（按住 Alt 可自由移動）" if on else "已關閉吸附格點")
 
     def settle(self, first=(), last=(), members=None, group_rects=None, note_pos=None) -> None:
         """讓群組與（不在群組內的）便利貼互不重疊。
@@ -1099,7 +1134,7 @@ class Board(BoardFeatures, QWidget):
                 continue
             inner = r.adjusted(1, 1, -1, -1)
             if any(inner.intersects(p) for p in placed):
-                spot = self._free_spot(r, placed)
+                spot = self._free_spot(r, placed, self.snap_grid)
                 shift(k, spot.x() - r.x(), spot.y() - r.y())
                 r = rect_of(k)
             placed.append(r)
@@ -1466,11 +1501,16 @@ class Board(BoardFeatures, QWidget):
         dx = delta.x() / self.zoom
         dy = delta.y() / self.zoom
         x0, y0, w0, h0 = d["rect"]
+        snap = self.snap_active()
         if d["mode"] == "resize":
+            if snap:                                   # 右下角對齊格點
+                dx, dy = snap_value(x0 + w0 + dx) - x0 - w0, snap_value(y0 + h0 + dy) - y0 - h0
             g.group.width = max(GROUP_MIN_W, w0 + dx)
             g.group.height = max(GROUP_MIN_H, h0 + dy)
             g.apply_geometry()
         else:
+            if snap:                                   # 群組框左上角對齊格點
+                dx, dy = snap_value(x0 + dx) - x0, snap_value(y0 + dy) - y0
             dx = max(dx, -min([x0] + [x for x, _ in d["items"].values()] + [x for x, _ in d["kids"].values()]))
             dy = max(dy, -min([y0] + [y for _, y in d["items"].values()] + [y for _, y in d["kids"].values()]))
             g.group.x, g.group.y = x0 + dx, y0 + dy
@@ -2010,6 +2050,9 @@ class Board(BoardFeatures, QWidget):
         act_map = look.addAction(icons.icon("map", dim), "顯示小地圖")
         act_map.setCheckable(True)
         act_map.setChecked(self.view.minimap.enabled_by_user)
+        act_snap = look.addAction(icons.icon("align", dim), "吸附格點（按住 Alt 可自由移動）")
+        act_snap.setCheckable(True)
+        act_snap.setChecked(self.snap_grid)
         menu.addMenu(look)
         menu.addSeparator()
 
@@ -2064,6 +2107,9 @@ class Board(BoardFeatures, QWidget):
             return
         if chosen is act_backups:
             self.open_backups()
+            return
+        if chosen is act_snap:
+            self.set_snap_grid(act_snap.isChecked())
             return
         if chosen is act_map:
             mm = self.view.minimap
