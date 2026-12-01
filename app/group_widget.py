@@ -24,6 +24,7 @@ HEADER_H = 40.0
 GROUP_HEADER_H = HEADER_H
 GRIP = 18.0
 PAD = 20.0
+COLLAPSED_MIN_W = 150.0     # 收合後最窄的寬度
 MIN_W = 220.0
 MIN_H = 140.0
 RADIUS = 14.0
@@ -63,7 +64,7 @@ class GroupShadow(QGraphicsEffect):
         if self.color.alpha() > 0 and self.blur > 0:
             z = g.zoom
             m = g._margin * z
-            box = QRectF(m, m, g.group.width * z, g.visual_height() * z)
+            box = QRectF(m, m, g.visual_width() * z, g.visual_height() * z)
             dev = painter.device()
             dpr = dev.devicePixelRatioF() if dev is not None else 1.0
             pm, corner = _shadow_tile(self.blur, RADIUS * z, self.color, dpr)
@@ -133,10 +134,23 @@ class GroupWidget(QWidget):
     def visual_height(self) -> float:
         return HEADER_H if self.collapsed else self.group.height
 
+    def visual_width(self) -> float:
+        """畫面上的寬度：收合時縮成剛好放得下標題、「已收合」與展開箭頭。"""
+        g = self.group
+        if not self.collapsed:
+            return g.width
+        name = g.name or "未命名群組"
+        cached = getattr(self, "_vw_cache", None)
+        if cached is None or cached[0] != name:
+            fm = QFontMetricsF(self._title_font)
+            cached = (name, PAD * 2 + fm.horizontalAdvance(name) + 110)
+            self._vw_cache = cached
+        return min(g.width, max(COLLAPSED_MIN_W, cached[1]))
+
     def logical_rect(self) -> QRectF:
         """畫面上看得到的範圍（收合時只有標題列）。"""
         g = self.group
-        return QRectF(g.x, g.y, g.width, self.visual_height())
+        return QRectF(g.x, g.y, self.visual_width(), self.visual_height())
 
     def full_rect(self) -> QRectF:
         """展開時的完整範圍。"""
@@ -144,7 +158,7 @@ class GroupWidget(QWidget):
         return QRectF(g.x, g.y, g.width, g.height)
 
     def toggle_rect(self) -> QRectF:
-        return QRectF(self.group.width - PAD - 22 + 6, (HEADER_H - 24) / 2, 24, 24)
+        return QRectF(self.visual_width() - PAD - 22 + 6, (HEADER_H - 24) / 2, 24, 24)
 
     def contains_center(self, rect: QRectF) -> bool:
         return self.logical_rect().contains(rect.center())
@@ -155,7 +169,8 @@ class GroupWidget(QWidget):
         m = self._margin
         ox, oy = self._outer_off.x(), self._outer_off.y()
         self.setGeometry(round((g.x + ox - m) * z), round((g.y + oy - m) * z),
-                         max(1, round((g.width + 2 * m) * z)), max(1, round((self.visual_height() + 2 * m) * z)))
+                         max(1, round((self.visual_width() + 2 * m) * z)),
+                         max(1, round((self.visual_height() + 2 * m) * z)))
         self._links_dirty()
 
     def _links_dirty(self) -> None:
@@ -174,7 +189,7 @@ class GroupWidget(QWidget):
     # ---------------------------------------------------------------- 拖曳傾斜
     def _tilt_margin(self) -> float:
         rad = math.radians(abs(DRAG_TILT))
-        return math.ceil(max(self.group.width, self.visual_height()) * math.sin(rad) / 2) + 3
+        return math.ceil(max(self.visual_width(), self.visual_height()) * math.sin(rad) / 2) + 3
 
     def set_lifted(self, on: bool, member_ids=(), kid_ids=()) -> None:
         """拖曳群組時整組（含子群組）微微傾斜，放開後轉回來。"""
@@ -309,7 +324,7 @@ class GroupWidget(QWidget):
         g = self.group
         dpr = self.devicePixelRatioF()
         z = self.zoom
-        cw, ch = g.width * z, self.visual_height() * z
+        cw, ch = self.visual_width() * z, self.visual_height() * z
         pad = self._PAD
         key = (round(cw * dpr), round(ch * dpr), dpr, z, theme.STYLE, g.color, g.name, self.collapsed,
                self.selected, self.highlight, self._area, self._editor is None, getattr(self, "count", None))
@@ -342,7 +357,7 @@ class GroupWidget(QWidget):
     def _render(self, p: QPainter) -> None:
         c = theme.note_colors(self.group.color)
         g = self.group
-        w, h = g.width, self.visual_height()
+        w, h = self.visual_width(), self.visual_height()
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
         p.setRenderHint(QPainter.RenderHint.TextAntialiasing)
         p.scale(self.zoom, self.zoom)

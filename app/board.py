@@ -56,10 +56,11 @@ class _PosEvent:
 class _Block:
     """上層群組排版時把子群組當成一塊，介面和便利貼相同（note.id/x/width、logical_h、logical_rect）。"""
 
-    def __init__(self, gid: int, rect: QRectF, vis_h: float):
-        self.note = SimpleNamespace(id=("g", gid), x=rect.x(), width=rect.width())
+    def __init__(self, gid: int, rect: QRectF, vis_h: float, vis_w: float | None = None):
+        w = rect.width() if vis_w is None else vis_w        # 收合的子群組只佔標題寬度
+        self.note = SimpleNamespace(id=("g", gid), x=rect.x(), width=w)
         self.logical_h = vis_h
-        self._rect = QRectF(rect.x(), rect.y(), rect.width(), vis_h)
+        self._rect = QRectF(rect.x(), rect.y(), w, vis_h)
 
     def logical_rect(self) -> QRectF:
         return QRectF(self._rect)
@@ -119,6 +120,7 @@ class Board(BoardFeatures, QWidget):
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self.setAutoFillBackground(False)
         self.setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent, True)
+        self.setMouseTracking(True)      # 滑過連線時顯示可拖曳的把手
         self._init_features()
 
     # ================================================================== 載入
@@ -850,7 +852,7 @@ class Board(BoardFeatures, QWidget):
                 crect, cpos = self._plan_group_layout_core(c, cws, None, dropped, cbase)
                 vis_h = crect.height()
             subs[cid] = (crect, cpos)
-            items.append(_Block(cid, crect, vis_h))
+            items.append(_Block(cid, crect, vis_h, c.visual_width() if c.collapsed else None))
         rect, pos = self._plan_group_layout_core(g, items, cols, dropped, base)
         for cid, (crect, cpos) in subs.items():
             x, y = pos.pop(("g", cid))
@@ -1055,7 +1057,9 @@ class Board(BoardFeatures, QWidget):
             if kind == "g":
                 g = self.groups[i]
                 r = full(i)
-                return QRectF(r.x(), r.y(), r.width(), g.visual_height() if g.collapsed else r.height())
+                if g.collapsed:
+                    return QRectF(r.x(), r.y(), min(r.width(), g.visual_width()), g.visual_height())
+                return r
             w = self.notes[i]
             x, y = note_pos.get(i, (w.note.x, w.note.y))
             return QRectF(x, y, w.note.width, w.logical_h)
@@ -1720,7 +1724,7 @@ class Board(BoardFeatures, QWidget):
         name, color = dlg.result_values()
         g.group.name, g.group.color = name, color
         self.storage.update_group(g.group.id, name=name, color=color)
-        g.update()
+        self._after_rename(g)
 
     def rename_group(self, g: GroupWidget, name: str) -> None:
         name = name.strip()
@@ -1728,7 +1732,19 @@ class Board(BoardFeatures, QWidget):
             return
         g.group.name = name
         self.storage.update_group(g.group.id, name=name)
+        self._after_rename(g)
+
+    def _after_rename(self, g: GroupWidget) -> None:
+        """改名後：收合的群組寬度跟著標題變，所在的上層群組重新排列。"""
         g.update()
+        if not g.collapsed:
+            return
+        g.apply_geometry()
+        parent = self.parent_of(g)
+        if parent is not None and not parent.collapsed:
+            self.relayout_groups([parent])
+        else:
+            self.settle(first=[("g", g.group.id)])
 
     def remove_group(self, g: GroupWidget, with_notes: bool = False) -> None:
         """刪除群組。with_notes：連同裡面的便利貼與子群組；否則便利貼留在原處，子群組變成一般群組。"""
@@ -1881,6 +1897,9 @@ class Board(BoardFeatures, QWidget):
                 self.message.emit("已取消連線")
                 e.accept()
                 return
+            if self.link_press(e):          # 按在連線上：拖曳調整路線
+                e.accept()
+                return
             if not (e.modifiers() & Qt.KeyboardModifier.ControlModifier):
                 self.clear_selection()
             self.band_press(e)
@@ -1893,9 +1912,15 @@ class Board(BoardFeatures, QWidget):
             self.view.verticalScrollBar().setValue(round(self._pan["v"] - delta.y()))
             e.accept()
             return
+        if self._link_drag is not None:
+            self.link_drag_move(e)
+            e.accept()
+            return
         if self.band_move(e):
             e.accept()
             return
+        if not e.buttons():
+            self.link_hover(e.position())
         super().mouseMoveEvent(e)
 
     def mouseReleaseEvent(self, e):  # noqa: N802
@@ -1904,12 +1929,20 @@ class Board(BoardFeatures, QWidget):
             self.unsetCursor()
             e.accept()
             return
+        if e.button() == Qt.MouseButton.LeftButton and self.link_release(e):
+            e.accept()
+            return
         if e.button() == Qt.MouseButton.LeftButton and self.band_release(e):
             e.accept()
             return
         super().mouseReleaseEvent(e)
 
     def contextMenuEvent(self, e):  # noqa: N802
+        if self.links:
+            hit = self.link_layer.hit(self.to_logical(e.pos()), self._link_tol())
+            if hit is not None:
+                self.show_link_menu(hit[0], e.globalPos())
+                return
         dim = theme.TEXT_DIM
         menu = theme.dark_menu(self)
         act_paste = menu.addAction(icons.icon("copy", dim), "貼上\tCtrl+V")
@@ -2662,8 +2695,20 @@ class Board(BoardFeatures, QWidget):
         ids = [i for i in ids if i in self.notes]
         if not ids:
             return
+        self._finish_anim()
+        # 群組裡的便利貼刪掉後，群組重新排列、縮到剛好大小（復原時回到原本的樣子）
+        src = {g.group.id: g for i in ids
+               if not self.notes[i].isHidden()
+               and (g := self._group_at(self.notes[i].logical_rect().center())) is not None
+               and not g.collapsed}
+        snapshot = self._snapshot() if src else None
         self._remove_note_widgets(ids)
-        self._undo.append({"kind": "delete", "notes": ids, "groups": []})
+        if src:
+            self.relayout_groups([g for g in src.values() if g.group.id in self.groups])
+        entry = {"kind": "delete", "notes": ids, "groups": []}
+        if snapshot is not None:
+            entry["snapshot"] = snapshot
+        self._undo.append(entry)
         self.refresh_group_counts()
         self.update_extent()
         self._emit_counts()
@@ -2728,6 +2773,8 @@ class Board(BoardFeatures, QWidget):
             self._undo_created(entry)
         elif kind == "archive":
             self._undo_archive(entry)
+        elif kind == "link_route":
+            self._undo_link_route(entry)
         elif kind == "note_body":
             w = self.notes.get(entry["id"])
             self.storage.update_note(entry["id"], body=entry["body"])
@@ -3247,7 +3294,7 @@ class MiniMap(QWidget):
         b = self.view.board
         notes = tuple((round(w.note.x), round(w.note.y), round(w.note.width), round(w.logical_h),
                        w.note.color, w.dimmed, w.isHidden()) for w in b.notes.values())
-        groups = tuple((round(g.group.x), round(g.group.y), round(g.group.width), round(g.logical_rect().height()),
+        groups = tuple((round(g.group.x), round(g.group.y), round(g.logical_rect().width()), round(g.logical_rect().height()),
                         g.group.color) for g in b.groups.values())
         return (self.width(), self.height(), self.devicePixelRatioF(), theme.STYLE, round(b.zoom, 4),
                 b.width(), b.height(), notes, groups)

@@ -71,7 +71,8 @@ CREATE TABLE IF NOT EXISTS links (
     dst         INTEGER NOT NULL,
     created_at  TEXT NOT NULL,
     src_kind    TEXT NOT NULL DEFAULT 'n',   -- n = 便利貼、g = 群組
-    dst_kind    TEXT NOT NULL DEFAULT 'n'
+    dst_kind    TEXT NOT NULL DEFAULT 'n',
+    route       TEXT NOT NULL DEFAULT ''     -- 使用者拖曳調整過的路線（JSON）；空的 = 自動繞行
 );
 
 CREATE TABLE IF NOT EXISTS note_history (
@@ -268,6 +269,8 @@ class Storage:
         for name in ("src_kind", "dst_kind"):
             if name not in cols:
                 self.conn.execute(f"ALTER TABLE links ADD COLUMN {name} TEXT NOT NULL DEFAULT 'n'")
+        if "route" not in cols:
+            self.conn.execute("ALTER TABLE links ADD COLUMN route TEXT NOT NULL DEFAULT ''")
 
     def close(self) -> None:
         try:
@@ -570,6 +573,22 @@ class Storage:
                                 (sk, si, dk, di, now_iso()))
         self.conn.commit()
         return cur.lastrowid
+
+    def link_routes(self) -> dict[int, dict]:
+        """使用者調整過路線的連線：{連線 id: {"sa": 起點邊, "sb": 終點邊, "c": [中間各段的位置]}}。"""
+        out = {}
+        for lid, text in self.conn.execute("SELECT id, route FROM links WHERE route != ''"):
+            try:
+                r = json.loads(text)
+                out[lid] = {"sa": int(r["sa"]), "sb": int(r["sb"]), "c": [float(v) for v in r["c"]]}
+            except (ValueError, KeyError, TypeError):
+                continue
+        return out
+
+    def set_link_route(self, link_id: int, route: dict | None) -> None:
+        text = json.dumps({"sa": route["sa"], "sb": route["sb"], "c": [round(v, 1) for v in route["c"]]})             if route else ""
+        self.conn.execute("UPDATE links SET route = ? WHERE id = ?", (text, link_id))
+        self.conn.commit()
 
     def remove_link(self, link_id: int) -> None:
         self.conn.execute("DELETE FROM links WHERE id = ?", (link_id,))

@@ -15,6 +15,8 @@ COMFORT = 22.0     # 比這更靠近便利貼的路段成本加重：有空間�
 NEAR_COST = 0.7    # 靠近便利貼的路段，每單位長度多算這麼多
 STUB = 16.0        # 從邊緣先直直走出去這麼長再轉彎
 BEND = 40.0        # 每轉一次彎的額外成本（等於多走這麼長）
+AWAY = 60.0        # 從背對另一端的那一邊出去（或從背面進來）的額外成本：路線比較順
+CHANNEL = 240.0    # 相鄰便利貼之間距離小於這個時，加一條走在正中間的格線
 REACH = 120.0      # 只在兩端外圍這麼遠的範圍內找路
 H_WEIGHT = 1.15   # A* 估計值放大倍數：越大越快，但路線可能多轉幾次彎
 _DIRS = ((1, 0), (0, 1), (-1, 0), (0, -1))      # 右、下、左、上
@@ -70,7 +72,8 @@ def region(a: Rect, b: Rect) -> Rect:
             max(a[2], b[2]) + REACH, max(a[3], b[3]) + REACH)
 
 
-def route(a: Rect, b: Rect, obstacles: list[Rect], off_a=(0.0, 0.0), off_b=(0.0, 0.0))         -> list[tuple[float, float]] | None:
+def route(a: Rect, b: Rect, obstacles: list[Rect], off_a=(0.0, 0.0), off_b=(0.0, 0.0)) \
+        -> list[tuple[float, float]] | None:
     """從 a 到 b 的直角路線（含兩端邊上的點）；找不到時回傳 None。
     obstacles 不要包含 a、b 本身；落在範圍外的會被忽略。"""
     reg = region(a, b)
@@ -82,6 +85,12 @@ def route(a: Rect, b: Rect, obstacles: list[Rect], off_a=(0.0, 0.0), off_b=(0.0,
     goals = _ports(b, blockers, off_b)
     if not starts or not goals:
         return None
+    acx, acy = (a[0] + a[2]) / 2, (a[1] + a[3]) / 2
+    bcx, bcy = (b[0] + b[2]) / 2, (b[1] + b[3]) / 2
+
+    def away(d, fx, fy, tx, ty):
+        dx, dy = _DIRS[d]
+        return AWAY if dx * (tx - fx) + dy * (ty - fy) <= 0 else 0.0
 
     xs = {reg[0], reg[2]}
     ys = {reg[1], reg[3]}
@@ -97,6 +106,21 @@ def route(a: Rect, b: Rect, obstacles: list[Rect], off_a=(0.0, 0.0), off_b=(0.0,
         xs.add((max(a[0], b[0]) + min(a[2], b[2])) / 2)
     if a[3] <= b[1] or b[3] <= a[1]:
         ys.add((max(a[1], b[1]) + min(a[3], b[3])) / 2)
+    # 相鄰便利貼之間通道的中線：穿過一排便利貼時走在縫隙正中間，不會一下貼左邊一下貼右邊
+    core = (min(a[0], b[0]) - 40, min(a[1], b[1]) - 40, max(a[2], b[2]) + 40, max(a[3], b[3]) + 40)
+    raw = [o for o in obstacles if o[2] > core[0] and o[0] < core[2] and o[3] > core[1] and o[1] < core[3]]
+    if len(raw) > 24:
+        raw = []            # 很密的時候不加通道中線（格線太多會變慢）
+    raw += [a, b]
+    for o in raw:
+        right = min((q[0] for q in raw if q is not o and 0 < q[0] - o[2] < CHANNEL
+                     and q[1] < o[3] and o[1] < q[3]), default=None)
+        if right is not None:
+            xs.add((o[2] + right) / 2)
+        below = min((q[1] for q in raw if q is not o and 0 < q[1] - o[3] < CHANNEL
+                     and q[0] < o[2] and o[0] < q[2]), default=None)
+        if below is not None:
+            ys.add((o[3] + below) / 2)
     xs = sorted(x for x in xs if reg[0] <= x <= reg[2])
     ys = sorted(y for y in ys if reg[1] <= y <= reg[3])
     nx, ny = len(xs), len(ys)
@@ -111,11 +135,11 @@ def route(a: Rect, b: Rect, obstacles: list[Rect], off_a=(0.0, 0.0), off_b=(0.0,
             j_in0, j_in1 = bisect_right(ys, o[1]), bisect_left(ys, o[3])
             i_e0, j_e0 = bisect_left(xs, o[0]), bisect_left(ys, o[1])        # 從左邊／上邊那條線開始的線段
             if i_in1 > i_e0:
-                ones = b"" * (i_in1 - i_e0)
+                ones = b"\x01" * (i_in1 - i_e0)
                 for j in range(j_in0, j_in1):
                     hseg[j * nx + i_e0:j * nx + i_in1] = ones          # xs[i]→xs[i+1]、y=ys[j]
             if i_in1 > i_in0:
-                ones = b"" * (i_in1 - i_in0)
+                ones = b"\x01" * (i_in1 - i_in0)
                 for j in range(j_e0, j_in1):
                     vseg[j * nx + i_in0:j * nx + i_in1] = ones         # x=xs[i]、ys[j]→ys[j+1]
                 if nodes is not None:
@@ -131,7 +155,7 @@ def route(a: Rect, b: Rect, obstacles: list[Rect], off_a=(0.0, 0.0), off_b=(0.0,
     yi = {y: k for k, y in enumerate(ys)}
     goal_at: dict[int, list] = {}
     for p, q, d, stub in goals:
-        goal_at.setdefault(yi[q[1]] * nx + xi[q[0]], []).append((p, d, stub))
+        goal_at.setdefault(yi[q[1]] * nx + xi[q[0]], []).append((p, d, stub + away(d, p[0], p[1], acx, acy)))
     gxa = min(q[0] for _p, q, _d, _s in goals)
     gxb = max(q[0] for _p, q, _d, _s in goals)
     gya = min(q[1] for _p, q, _d, _s in goals)
@@ -149,6 +173,7 @@ def route(a: Rect, b: Rect, obstacles: list[Rect], off_a=(0.0, 0.0), off_b=(0.0,
     first: dict[int, tuple] = {}
     for p, q, d, stub in starts:
         st = (yi[q[1]] * nx + xi[q[0]]) * 4 + d
+        stub += away(d, p[0], p[1], bcx, bcy)
         if best_g.get(st, 1e18) > stub:
             best_g[st] = stub
             parent[st] = -1
@@ -232,3 +257,77 @@ def _straighten(pts: list[tuple[float, float]], b: Rect) -> list[tuple[float, fl
     if abs(p0[0] - m1[0]) < 1e-6 and abs(m1[1] - m2[1]) < 1e-6 and abs(m2[0] - p1[0]) < 1e-6             and abs(m2[0] - m1[0]) <= 2 * MARGIN + 4 and b[0] + 6 < p0[0] < b[2] - 6:
         return [p0, (p0[0], p1[1])]
     return pts
+
+
+# ================================================================== 使用者調整的路線
+# 路線記成 {"sa": 起點從哪一邊出去, "sb": 終點從哪一邊進來, "c": [中間各段的位置]}。
+# 邊：0 右、1 下、2 左、3 上。第一段從起點的邊直直出去（左右邊是水平段），之後水平、垂直交替，
+# c 依序是中間每一段的位置（垂直段記 x、水平段記 y），最後一段直直進入終點的邊。
+# 端點移動時只有第一段與最後一段跟著伸縮，中間的形狀不變。
+
+def side_point(r: Rect, side: int, off: tuple[float, float] = (0.0, 0.0)) -> tuple[float, float]:
+    """邊上的出入口（與自動路線相同的錯開方式）。"""
+    x0, y0, x1, y1 = r
+    lim_y, lim_x = max(0.0, (y1 - y0) / 2 - 10), max(0.0, (x1 - x0) / 2 - 10)
+    cy = (y0 + y1) / 2 + max(-lim_y, min(lim_y, off[0]))
+    cx = (x0 + x1) / 2 + max(-lim_x, min(lim_x, off[1]))
+    return ((x1, cy), (cx, y1), (x0, cy), (cx, y0))[side]
+
+
+def model_points(a: Rect, b: Rect, model: dict, off_a=(0.0, 0.0), off_b=(0.0, 0.0)) -> list[tuple[float, float]]:
+    """依使用者路線算出完整的點（不合併：第 i 段就是 points[i]→points[i+1]）。
+    第 0 段與最後一段是接到端點的固定段，第 1..len(c) 段對應 c。"""
+    p0 = side_point(a, model["sa"], off_a)
+    p1 = side_point(b, model["sb"], off_b)
+    pts = [p0]
+    cur = p0
+    horiz = model["sa"] in (0, 2)
+    for v in model["c"]:
+        cur = (v, cur[1]) if horiz else (cur[0], v)
+        pts.append(cur)
+        horiz = not horiz
+    # 最後一段的方向由終點的邊決定；接上去之前的那一段對齊終點
+    pts.append((p1[0], cur[1]) if horiz else (cur[0], p1[1]))
+    pts.append(p1)
+    return pts
+
+
+def to_model(pts: list[tuple[float, float]]) -> dict | None:
+    """把自動路線（合併過的直角折線）轉成可以調整的路線；不是直角折線時回傳 None。"""
+    if len(pts) < 2:
+        return None
+    segs = []
+    for p, q in zip(pts, pts[1:]):
+        dx, dy = q[0] - p[0], q[1] - p[1]
+        if abs(dx) > 1e-6 and abs(dy) > 1e-6:
+            return None
+        if abs(dx) < 1e-6 and abs(dy) < 1e-6:
+            continue
+        segs.append((p, q, abs(dy) < 1e-6))
+    if not segs:
+        return None
+
+    def out_side(dx, dy):           # 往這個方向走出去 = 從哪一邊出去
+        return 0 if dx > 0 else 2 if dx < 0 else 1 if dy > 0 else 3
+
+    f0, f1, _h = segs[0]
+    l0, l1, _h = segs[-1]
+    sa = out_side(f1[0] - f0[0], f1[1] - f0[1])
+    sb = (out_side(l1[0] - l0[0], l1[1] - l0[1]) + 2) % 4      # 往右走進來 = 從左邊進來
+    if len(segs) == 1:
+        # 一直線：中間放一段長度為 0 的垂直段，拖曳時才有東西可以調
+        p, q, h = segs[0]
+        c = [(p[0] + q[0]) / 2] if h else [(p[1] + q[1]) / 2]
+    else:
+        c = [(p[0] if not h else p[1]) for p, q, h in segs[1:-1]]
+    return {"sa": sa, "sb": sb, "c": c}
+
+
+def stub_coord(p: tuple[float, float], side: int) -> float:
+    """從 p 沿著邊的方向走出去 STUB 的位置（拖曳第一段或最後一段時新增的轉角用）。"""
+    dx, dy = _DIRS[side]
+    return p[0] + dx * STUB if dx else p[1] + dy * STUB
+
+
+def simplify(pts):
+    return _simplify(pts)

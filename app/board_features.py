@@ -14,7 +14,7 @@ from PySide6.QtCore import QPointF, QRect, QRectF, Qt, QTimer, QUrl
 from PySide6.QtGui import QColor, QCursor, QPainter, QPainterPath, QPen, QPolygonF
 from PySide6.QtWidgets import QApplication, QWidget
 
-from . import link_route, theme
+from . import icons, link_route, theme
 from .clipboard import NoteSpec
 
 REPEAT_LABELS = {"": "不重複", "daily": "每天", "weekdays": "平日（週一～週五）", "weekly": "每週", "monthly": "每月"}
@@ -185,6 +185,8 @@ class LinkLayer(QWidget):
         self._offs = None                       # 同一端有多條連線時，各條出入口沿邊錯開的距離
         self._flush_queued = False
         self._drawn: dict[int, tuple] = {}      # 上次畫的路線與是否強調：沒變就不重畫
+        self._raw: dict[int, list] = {}         # 直角路線的點（端點還沒往內推），拖曳調整時用
+        self._hover = None                      # 滑鼠停在哪一條連線上（顯示可拖曳的把手）
         # 每次重畫最多花 BUDGET（拖曳中）或 IDLE_BUDGET 秒找路；來不及的先用簡單路線（或沿用舊路線），
         # 停下來 SETTLE 毫秒後再分幾輪全部找好，畫面不會卡住。
         self._stale: set[int] = set()
@@ -311,7 +313,19 @@ class LinkLayer(QWidget):
         if ra.intersects(rc) and not grouped:
             return None
         k = self.INSET
-        route = None if ra.intersects(rc) else self._route(lid, s, d, ra, rc)
+        man = getattr(b, "link_routes", {}).get(lid)
+        if ra.intersects(rc):
+            route = None
+        elif man is not None:
+            offs = self._port_offsets()
+            route = link_route.simplify(link_route.model_points(
+                self._rt(ra), self._rt(rc), man, offs.get((lid, s), (0.0, 0.0)), offs.get((lid, d), (0.0, 0.0))))
+        else:
+            route = self._route(lid, s, d, ra, rc)
+        if route and len(route) >= 2:
+            self._raw[lid] = route
+        else:
+            self._raw.pop(lid, None)
         if route and len(route) >= 2:
             pts = [QPointF(x, y) for x, y in route]
             pts[0] = self._push_in(pts[0], pts[1], k)
@@ -320,7 +334,7 @@ class LinkLayer(QWidget):
             pts = [_edge_point(ra.adjusted(k, k, -k, -k), rc.center()),
                    _edge_point(rc.adjusted(k / 2, k / 2, -k / 2, -k / 2), ra.center())]
         sg = getattr(b, "selected_group", None)
-        hot = s in sel or d in sel or (sg is not None and ("g", sg) in (s, d))
+        hot = s in sel or d in sel or (sg is not None and ("g", sg) in (s, d)) or lid == self._hover
         return (lid, pts[0], pts[-1], theme.note_colors(b.link_color(s))["ac"], hot, pts)
 
     @staticmethod
@@ -430,6 +444,72 @@ class LinkLayer(QWidget):
         self._drawn[lid] = sig
         self.update(r)
 
+    # ------------------------------------------------------------ 拖曳調整路線
+    def hit(self, lp: QPointF, tol: float):
+        """邏輯座標 lp 附近的連線線段：(連線 id, 是否水平段)；沒有回傳 None。"""
+        best = None
+        x, y = lp.x(), lp.y()
+        for lid, (pts, _hot) in self._drawn.items():
+            if lid not in self.board.links:
+                continue
+            for (ax, ay), (bx, by) in zip(pts, pts[1:]):
+                if abs(ay - by) < 1e-6 and min(ax, bx) - tol <= x <= max(ax, bx) + tol:
+                    dist, horiz = abs(y - ay), True
+                elif abs(ax - bx) < 1e-6 and min(ay, by) - tol <= y <= max(ay, by) + tol:
+                    dist, horiz = abs(x - ax), False
+                else:
+                    continue
+                if dist <= tol and (best is None or dist < best[0]):
+                    best = (dist, lid, horiz)
+        return None if best is None else (best[1], best[2])
+
+    def route_info(self, lid: int):
+        """(起點範圍, 終點範圍, 起點偏移, 終點偏移, 路線) 給拖曳用；不是直角路線時回傳 None。"""
+        b = self.board
+        pair = b.links.get(lid)
+        if pair is None:
+            return None
+        a, c = b.link_end(pair[0]), b.link_end(pair[1])
+        if a is None or c is None:
+            return None
+        self._offs = None
+        offs = self._port_offsets()
+        oa, oc = offs.get((lid, pair[0]), (0.0, 0.0)), offs.get((lid, pair[1]), (0.0, 0.0))
+        model = b.link_routes.get(lid)
+        if model is None:
+            raw = self._raw.get(lid)
+            model = link_route.to_model(raw) if raw else None
+        if model is None:
+            return None
+        return (self._rt(a.logical_rect()), self._rt(c.logical_rect()), oa, oc,
+                {"sa": model["sa"], "sb": model["sb"], "c": [round(v, 1) for v in model["c"]]})
+
+    def route_changed(self, lid: int) -> None:
+        """使用者調整（或重設）了路線：馬上重算、重畫。"""
+        self._routes.pop(lid, None)
+        self._stale.discard(lid)
+        self._dirty.add(lid)
+        self._flush()
+
+    def set_hover(self, lid) -> None:
+        if lid == self._hover:
+            return
+        old, self._hover = self._hover, lid
+        for i in (old, lid):
+            if i is not None:
+                self._dirty.add(i)
+        self._flush()
+
+    def _paint_handles(self, p: QPainter, pts, col: QColor, z: float) -> None:
+        """滑過連線時，每一段中間畫一個小把手：提示可以拖曳調整。"""
+        p.setPen(QPen(self._halo(), 2))
+        p.setBrush(col)
+        for a, c in zip(pts, pts[1:]):
+            if math.hypot(c.x() - a.x(), c.y() - a.y()) < 26:
+                continue
+            m = QPointF((a.x() + c.x()) / 2 * z, (a.y() + c.y()) / 2 * z)
+            p.drawEllipse(m, 4.2 * max(z, 0.7), 4.2 * max(z, 0.7))
+
     def _settle_now(self) -> None:
         """停下來了：把先用簡單路線、舊路線頂著的連線重新找好。每一輪最多 IDLE_BUDGET 秒，其餘下一輪再做。"""
         if time.perf_counter() - self._last_move < self.BUSY:
@@ -506,6 +586,8 @@ class LinkLayer(QWidget):
             col.setAlpha(255 if hot else 225)
             self._arrow(p, [QPointF(q.x() * z, q.y() * z) for q in pts], col,
                         z * (1.35 if hot else 1.0), self._halo(), self.RADIUS * z)
+            if lid == self._hover and lid in self._raw:
+                self._paint_handles(p, pts, col, z)
         self._rects = rects
         src = b.link_end(b._link_from) if b._link_from is not None else None
         if src is not None:
@@ -608,6 +690,8 @@ class BoardFeatures:
     def _init_features(self) -> None:
         from .ocr import OcrRunner
         self.links: dict[int, tuple[int, int]] = {}
+        self.link_routes: dict[int, dict] = {}      # 使用者拖曳調整過的路線
+        self._link_drag: dict | None = None
         self._link_from = None          # 連線模式的起點：便利貼 id 或 ("g", 群組 id)
         self._band: dict | None = None
         self._resize: dict | None = None
@@ -1062,6 +1146,7 @@ class BoardFeatures:
     # ------------------------------------------------------------ 連線
     def load_links(self) -> None:
         self.links = {lid: (s, d) for lid, s, d in self.storage.all_links()}
+        self.link_routes = {lid: r for lid, r in self.storage.link_routes().items() if lid in self.links}
         self.link_layer.setGeometry(0, 0, self.width(), self.height())
         self.link_layer.update()
 
@@ -1137,6 +1222,135 @@ class BoardFeatures:
         self.link_layer.update()
         self.message.emit("已建立連線（右鍵 →「連線」可移除）")
 
+    # ------------------------------------------------------------ 拖曳調整連線路線
+    def _link_tol(self) -> float:
+        return 7.0 / max(self.zoom, 0.2)
+
+    def link_hover(self, pos) -> bool:
+        """滑鼠在空白處移動：停在連線上時顯示把手與上下／左右箭頭游標。回傳是否停在連線上。"""
+        if self._link_from is not None or self._link_drag is not None or not self.links:
+            return False
+        hit = self.link_layer.hit(self.to_logical(pos), self._link_tol())
+        if hit is None:
+            if self.link_layer._hover is not None:
+                self.link_layer.set_hover(None)
+                self.unsetCursor()
+            return False
+        self.link_layer.set_hover(hit[0])
+        self.setCursor(Qt.CursorShape.SizeVerCursor if hit[1] else Qt.CursorShape.SizeHorCursor)
+        return True
+
+    def link_press(self, e) -> bool:
+        """在連線上按下左鍵：開始拖曳那一段。"""
+        if not self.links:
+            return False
+        lp = self.to_logical(e.position())
+        hit = self.link_layer.hit(lp, self._link_tol())
+        if hit is None:
+            return False
+        lid = hit[0]
+        info = self.link_layer.route_info(lid)
+        if info is None:
+            return False
+        ra, rc, oa, oc, model = info
+        pts = link_route.model_points(ra, rc, model, oa, oc)
+        best = None
+        for i, (a, c) in enumerate(zip(pts, pts[1:])):
+            if math.hypot(c[0] - a[0], c[1] - a[1]) < 0.5:
+                continue
+            horiz = abs(a[1] - c[1]) < 1e-6
+            if horiz and min(a[0], c[0]) - 8 <= lp.x() <= max(a[0], c[0]) + 8:
+                dist = abs(lp.y() - a[1])
+            elif not horiz and min(a[1], c[1]) - 8 <= lp.y() <= max(a[1], c[1]) + 8:
+                dist = abs(lp.x() - a[0])
+            else:
+                continue
+            if best is None or dist < best[0]:
+                best = (dist, i, horiz)
+        if best is None:
+            return False
+        old = self.link_routes.get(lid)
+        self._link_drag = {"lid": lid, "model": model, "pts": pts, "idx": best[1], "horiz": best[2],
+                           "start": lp, "moved": False,
+                           "old": None if old is None else {"sa": old["sa"], "sb": old["sb"], "c": list(old["c"])}}
+        self.link_layer.set_hover(lid)
+        return True
+
+    def link_drag_move(self, e) -> None:
+        d = self._link_drag
+        lp = self.to_logical(e.position())
+        delta = lp.y() - d["start"].y() if d["horiz"] else lp.x() - d["start"].x()
+        if not d["moved"] and abs(delta) * self.zoom < 3:
+            return
+        d["moved"] = True
+        m, pts, i = d["model"], d["pts"], d["idx"]
+        c = list(m["c"])
+        n = len(c)
+        a = pts[i]
+        val = round((a[1] if d["horiz"] else a[0]) + delta)
+        straight = n == 1 and abs(pts[1][0] - pts[2][0]) < 1e-6 and abs(pts[1][1] - pts[2][1]) < 1e-6
+        if straight and i in (0, 2):
+            # 一直線：整條平移成ㄇ字形
+            c = [link_route.stub_coord(pts[0], m["sa"]), val, link_route.stub_coord(pts[-1], m["sb"])]
+        elif 1 <= i <= n:
+            c[i - 1] = val
+        elif i == 0:
+            # 拖第一段：從起點先走一小段再轉彎，拖的是新的那一段
+            c = [link_route.stub_coord(pts[0], m["sa"]), val] + c
+        else:
+            c = c + [val, link_route.stub_coord(pts[-1], m["sb"])]
+        self.link_routes[d["lid"]] = {"sa": m["sa"], "sb": m["sb"], "c": c}
+        self.link_layer.route_changed(d["lid"])
+
+    def link_release(self, e) -> bool:
+        d, self._link_drag = self._link_drag, None
+        if d is None:
+            return False
+        lid = d["lid"]
+        if d["moved"] and lid in self.links:
+            self.storage.set_link_route(lid, self.link_routes.get(lid))
+            self._undo.append({"kind": "link_route", "lid": lid, "old": d["old"]})
+            self.undoable.emit("已調整連線路線（右鍵連線可「重設路線」）")
+        self.link_hover(e.position())
+        return True
+
+    def reset_link_route(self, lid: int) -> None:
+        old = self.link_routes.pop(lid, None)
+        if old is None:
+            return
+        self.storage.set_link_route(lid, None)
+        self._undo.append({"kind": "link_route", "lid": lid, "old": old})
+        self.link_layer.route_changed(lid)
+        self.undoable.emit("已重設連線路線（自動繞行）")
+
+    def _undo_link_route(self, entry) -> None:
+        lid = entry["lid"]
+        if lid not in self.links:
+            return
+        if entry["old"] is None:
+            self.link_routes.pop(lid, None)
+        else:
+            self.link_routes[lid] = entry["old"]
+        self.storage.set_link_route(lid, entry["old"])
+        self.link_layer.route_changed(lid)
+        self.message.emit("已復原連線路線")
+
+    def show_link_menu(self, lid: int, global_pos) -> None:
+        dim = theme.TEXT_DIM
+        menu = theme.dark_menu(self)
+        s, d = self.links[lid]
+        title = menu.addAction(f"{self.link_name(s)} → {self.link_name(d)}")
+        title.setEnabled(False)
+        menu.addSeparator()
+        act_reset = menu.addAction(icons.icon("history", dim), "重設路線（自動繞行）")
+        act_reset.setEnabled(lid in self.link_routes)
+        act_remove = menu.addAction(icons.icon("x", dim), "移除連線")
+        act = menu.exec(global_pos)
+        if act is act_reset:
+            self.reset_link_route(lid)
+        elif act is act_remove:
+            self.remove_link(lid)
+
     def links_of(self, key) -> list[tuple[int, object]]:
         """[(連線 id, 另一端)]；key 是便利貼 id 或 ("g", 群組 id)。"""
         out = []
@@ -1150,6 +1364,7 @@ class BoardFeatures:
     def remove_link(self, lid: int) -> None:
         self.storage.remove_link(lid)
         self.links.pop(lid, None)
+        self.link_routes.pop(lid, None)
         self.link_layer.update()
         self.message.emit("已移除連線")
 
@@ -1159,6 +1374,7 @@ class BoardFeatures:
         for lid in gone:
             self.storage.remove_link(lid)
             self.links.pop(lid, None)
+            self.link_routes.pop(lid, None)
         self.link_layer.update()
         self.message.emit(f"已移除 {len(gone)} 條連線")
 
