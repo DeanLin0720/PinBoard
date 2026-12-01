@@ -15,7 +15,7 @@ TEXT_FAINT = "#727782"
 TOOLBAR_BG = "#17191E"
 TOOLBAR_BORDER = "#23262C"
 BOARD_BG = "#14161A"
-BOARD_DOT = "#262A31"
+BOARD_DOT = "#3A3F49"
 LINK_COLOR = "#8AB8F5"
 TEXT_SOFT = "#C3C7CF"
 CODE_FG = "#F0C674"
@@ -47,17 +47,18 @@ _qcolor_cache: dict[str, dict[str, QColor]] = {}
 _DARK_CONST = dict(BG_MAIN=BG_MAIN, TEXT_MAIN=TEXT_MAIN, TEXT_DIM=TEXT_DIM, TEXT_FAINT=TEXT_FAINT,
                    TOOLBAR_BG=TOOLBAR_BG, TOOLBAR_BORDER=TOOLBAR_BORDER, BOARD_BG=BOARD_BG,
                    BOARD_DOT=BOARD_DOT, LINK_COLOR=LINK_COLOR, TEXT_SOFT=TEXT_SOFT, CODE_FG=CODE_FG)
-_LIGHT_CONST = dict(BG_MAIN="#F3F4F6", TEXT_MAIN="#1F2329", TEXT_DIM="#6B717C", TEXT_FAINT="#8D929B",
-                    TOOLBAR_BG="#FFFFFF", TOOLBAR_BORDER="#DADDE2", BOARD_BG="#ECEEF1",
-                    BOARD_DOT="#CDD1D8", LINK_COLOR="#2F6FC9", TEXT_SOFT="#3D434C", CODE_FG="#9A5B00")
+# 淺色主題用偏暖的紙張色（不是純白、冷灰），長時間看比較不刺眼
+_LIGHT_CONST = dict(BG_MAIN="#EFECE6", TEXT_MAIN="#24211D", TEXT_DIM="#6E6960", TEXT_FAINT="#8E887E",
+                    TOOLBAR_BG="#F8F6F2", TOOLBAR_BORDER="#DCD7CE", BOARD_BG="#E7E3DB",
+                    BOARD_DOT="#C4BDB0", LINK_COLOR="#2F6FC9", TEXT_SOFT="#3F3A33", CODE_FG="#9A5B00")
 _DARK_NOTES = {k: dict(v) for k, v in NOTE_COLORS.items()}
 _LIGHT_NOTES = {
-    "yellow": {"bg": "#FFF6CF", "bd": "#EBD98F", "ac": "#B8900A", "fg": "#4A3E12"},
-    "blue":   {"bg": "#E3EEFC", "bd": "#B9D2F2", "ac": "#2F74C9", "fg": "#1E3550"},
-    "green":  {"bg": "#E2F5EA", "bd": "#B4DEC5", "ac": "#24935A", "fg": "#183A28"},
-    "pink":   {"bg": "#FCE6F0", "bd": "#F0BCD3", "ac": "#C8497F", "fg": "#4D1D33"},
-    "purple": {"bg": "#EEE8FD", "bd": "#CFC2F5", "ac": "#7558D6", "fg": "#2F2550"},
-    "orange": {"bg": "#FDEBDC", "bd": "#F2C9A6", "ac": "#C96A1E", "fg": "#4A2C12"},
+    "yellow": {"bg": "#FCF0BE", "bd": "#E3CC78", "ac": "#B8900A", "fg": "#4A3E12"},
+    "blue":   {"bg": "#DDE9F8", "bd": "#AEC7E8", "ac": "#2F74C9", "fg": "#1E3550"},
+    "green":  {"bg": "#DAF0E2", "bd": "#A7D3B9", "ac": "#24935A", "fg": "#183A28"},
+    "pink":   {"bg": "#F9DFEA", "bd": "#E8B3CA", "ac": "#C8497F", "fg": "#4D1D33"},
+    "purple": {"bg": "#E8E1F9", "bd": "#C6B8EE", "ac": "#7558D6", "fg": "#2F2550"},
+    "orange": {"bg": "#FBE3CF", "bd": "#EBBE97", "ac": "#C96A1E", "fg": "#4A2C12"},
 }
 # 深色樣式裡出現的顏色 → 淺色主題的對應色
 _LIGHT_MAP = {
@@ -73,6 +74,22 @@ _LIGHT_MAP = {
     "#1D2026": "#F7F8FA", "#14161A": "#ECEEF1", "#3C414A": "#B0B5BD", "#0E0F12": "#C0C4CB",
     "#727782": "#8D929B", "#8AB8F5": "#2F6FC9", "#23262C80": "#FFFFFF80",
 }
+
+
+def _warm(c: str) -> str:
+    """淺色主題的中性灰白改成偏暖的紙張色（純白改米白），有顏色的不動。"""
+    body, alpha = c[:7], c[7:]
+    r, g, b = (int(body[i:i + 2], 16) for i in (1, 3, 5))
+    if max(r, g, b) - min(r, g, b) > 14 or (r + g + b) / 3 < 150:
+        return c
+    v = (r + g + b) / 3
+    if v >= 254:
+        return "#FAF8F4" + alpha
+    t = min(1.0, (v - 150) / 100)          # 越亮越偏暖
+    return "#{:02X}{:02X}{:02X}".format(min(255, round(v + 3 * t)), round(v), max(0, round(v - 7 * t))) + alpha
+
+
+_LIGHT_MAP = {k: _warm(v) for k, v in _LIGHT_MAP.items()}
 _LIGHT_MAP_UP = {k.upper(): v for k, v in _LIGHT_MAP.items()}
 
 
@@ -154,8 +171,8 @@ def _custom_colors(hexcode: str) -> dict[str, QColor]:
         h, s, l, _ = ac.getHslF()
         if l > 0.5:                     # 太亮的顏色在淺色底上看不清楚：壓暗當強調色
             ac = QColor.fromHslF(h, s, 0.42)
-        bg = _mix(QColor(hexcode), QColor("#FFFFFF"), 0.82)
-        bd = _mix(QColor(hexcode), QColor("#FFFFFF"), 0.6)
+        bg = _mix(QColor(hexcode), QColor("#FCFAF6"), 0.78)
+        bd = _mix(QColor(hexcode), QColor("#FCFAF6"), 0.55)
         fg = _mix(ac, QColor("#000000"), 0.6)
     else:
         h, s, l, _ = ac.getHslF()

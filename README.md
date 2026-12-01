@@ -2,10 +2,10 @@
 
 深色模式的桌面便利貼程式。在一整片佈告欄上暫存**文字、圖片、網址、檔案**四種便利貼，每張都可以隨意拖曳到任何位置；可以有多個佈告欄分頁。
 
-![深色主題：便利貼與含子群組的群組](docs/images/board-dark.png)
+![深色主題：便利貼、含子群組的群組與連線箭頭](docs/images/board-dark.png)
 
 <details>
-<summary>淺色主題（右側群組裡的「進行中」子群組已收合）</summary>
+<summary>淺色主題（暖紙色；右側群組裡的「待辦」子群組已收合）</summary>
 
 ![淺色主題](docs/images/board-light.png)
 

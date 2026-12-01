@@ -242,8 +242,9 @@ class Board(BoardFeatures, QWidget):
         spacing = DOT_SPACING * self.zoom
         if spacing < 4:
             return
-        size = max(1.0, self.zoom)
-        p.setPen(QPen(QColor(theme.BOARD_DOT), size, Qt.PenStyle.SolidLine, Qt.PenCapStyle.SquareCap))
+        size = max(1.5, 1.6 * self.zoom)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)        # 圓點：比 1px 方點清楚又不搶眼
+        p.setPen(QPen(QColor(theme.BOARD_DOT), size, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
         # 只畫重繪範圍內的點；座標用格子編號算（不累加浮點數），迴圈外先算好邊界
         i0 = math.floor(r.left() / spacing)
         j0 = math.floor(r.top() / spacing)
