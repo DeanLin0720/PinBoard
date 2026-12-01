@@ -8,7 +8,7 @@ from types import SimpleNamespace
 
 from PySide6.QtCore import (QEasingCurve, QMimeData, QPoint, QPointF, QRect, QRectF, QSize, Qt, QTimer, QUrl,
                             QVariantAnimation, Signal)
-from PySide6.QtGui import QColor, QDesktopServices, QImage, QPainter, QPen, QPixmap
+from PySide6.QtGui import QBrush, QColor, QDesktopServices, QImage, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import (QApplication, QButtonGroup, QDialog, QFileDialog, QFrame,
                                QHBoxLayout, QLabel, QPushButton, QScrollArea, QSizePolicy,
                                QWidget)
@@ -242,18 +242,25 @@ class Board(BoardFeatures, QWidget):
         spacing = DOT_SPACING * self.zoom
         if spacing < 4:
             return
-        size = max(1.5, 1.6 * self.zoom)
-        p.setRenderHint(QPainter.RenderHint.Antialiasing)        # 圓點：比 1px 方點清楚又不搶眼
-        p.setPen(QPen(QColor(theme.BOARD_DOT), size, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
-        # 只畫重繪範圍內的點；座標用格子編號算（不累加浮點數），迴圈外先算好邊界
-        i0 = math.floor(r.left() / spacing)
-        j0 = math.floor(r.top() / spacing)
-        i1 = math.floor((r.right() + 1) / spacing)
-        j1 = math.floor((r.bottom() + 1) / spacing)
-        xs = [(i + 0.5) * spacing for i in range(i0, i1 + 1)]
-        points = [QPointF(x, (j + 0.5) * spacing) for j in range(j0, j1 + 1) for x in xs]
-        if points:
-            p.drawPoints(points)
+        # 點陣畫成一格小圖重複鋪滿（比逐點畫反鋸齒圓點快很多，拖曳時每格都要重畫）
+        dpr = self.devicePixelRatioF()
+        n = max(4, round(spacing * dpr))            # 一格的裝置像素（取整數，避免鋪排時累積誤差）
+        key = (n, dpr, theme.BOARD_DOT, self.zoom)
+        tile = getattr(self, "_dot_tile", None)
+        if tile is None or self._dot_key != key:
+            tile = QPixmap(n, n)
+            tile.setDevicePixelRatio(dpr)
+            tile.fill(QColor(theme.BOARD_BG))
+            tp = QPainter(tile)
+            tp.setRenderHint(QPainter.RenderHint.Antialiasing)   # 圓點：比 1px 方點清楚又不搶眼
+            size = max(1.5, 1.6 * self.zoom)
+            tp.setPen(QPen(QColor(theme.BOARD_DOT), size, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+            c = n / dpr / 2
+            tp.drawPoint(QPointF(c, c))
+            tp.end()
+            self._dot_tile, self._dot_key = tile, key
+        p.setBrushOrigin(0, 0)
+        p.fillRect(r, QBrush(tile))
 
     # ================================================================== 尺寸與縮放
     def update_extent(self, grow_only: bool = False) -> None:

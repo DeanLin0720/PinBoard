@@ -11,7 +11,7 @@ import math
 from typing import TYPE_CHECKING
 
 from PySide6.QtCore import QEasingCurve, QEvent, QPointF, QRectF, Qt, QVariantAnimation
-from PySide6.QtGui import QColor, QFont, QFontMetricsF, QPainter, QPainterPath, QPen
+from PySide6.QtGui import QColor, QFont, QFontMetricsF, QPainter, QPainterPath, QPen, QPixmap
 from PySide6.QtWidgets import QGraphicsEffect, QLineEdit, QWidget
 
 from . import icons, theme
@@ -301,20 +301,51 @@ class GroupWidget(QWidget):
             self.update()
 
     # ---------------------------------------------------------------- 繪製
+    _PAD = 2       # 快取四周留透明邊（裝置像素），傾斜旋轉時邊緣才平滑
+
     def paintEvent(self, e):  # noqa: N802
+        # 群組框畫成點陣圖快取（不含傾斜）：拖曳便利貼經過、拖動整個群組時只貼圖或旋轉貼圖，
+        # 不必每一格重畫半透明的大圓角框與標題。外觀有關的狀態都放進 key，變了才重畫。
+        g = self.group
+        dpr = self.devicePixelRatioF()
+        z = self.zoom
+        cw, ch = g.width * z, self.visual_height() * z
+        pad = self._PAD
+        key = (round(cw * dpr), round(ch * dpr), dpr, z, theme.STYLE, g.color, g.name, self.collapsed,
+               self.selected, self.highlight, self._area, self._editor is None, getattr(self, "count", None))
+        pm = getattr(self, "_cache", None)
+        if pm is None or self._cache_key != key:
+            pm = QPixmap(key[0] + 2 * pad, key[1] + 2 * pad)
+            pm.setDevicePixelRatio(dpr)
+            pm.fill(Qt.GlobalColor.transparent)
+            pp = QPainter(pm)
+            pp.translate(pad / dpr, pad / dpr)
+            self._render(pp)
+            pp.end()
+            self._cache, self._cache_key = pm, key
+        p = QPainter(self)
+        m = self._margin * z - pad / dpr
+        tilt = self._tilt or self._outer_tilt
+        if tilt:
+            p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+            p.setRenderHint(QPainter.RenderHint.Antialiasing)
+            p.translate(m + pad / dpr + cw / 2, m + pad / dpr + ch / 2)
+            p.rotate(tilt)
+            p.translate(-cw / 2 - pad / dpr, -ch / 2 - pad / dpr)
+            p.drawPixmap(QPointF(0, 0), pm)
+        else:
+            r = QRectF(e.rect())
+            src = r.translated(-m, -m)
+            p.drawPixmap(r, pm, QRectF(src.x() * dpr, src.y() * dpr, src.width() * dpr, src.height() * dpr))
+        p.end()
+
+    def _render(self, p: QPainter) -> None:
         c = theme.note_colors(self.group.color)
         g = self.group
         w, h = g.width, self.visual_height()
-        p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
         p.setRenderHint(QPainter.RenderHint.TextAntialiasing)
         p.scale(self.zoom, self.zoom)
-        p.translate(self._margin, self._margin)
-        tilt = self._tilt or self._outer_tilt
-        if tilt:
-            p.translate(w / 2, h / 2)
-            p.rotate(tilt)
-            p.translate(-w / 2, -h / 2)
 
         outer = QRectF(1, 1, w - 2, h - 2)
         fill = QColor(c["bg"])
@@ -368,7 +399,6 @@ class GroupWidget(QWidget):
                     "chevron-right" if self.collapsed else "chevron-down",
                     c["fg"] if self._area == "toggle" else theme.TEXT_DIM)
         if self.collapsed:
-            p.end()
             return
 
         # 右下角縮放把手
@@ -376,7 +406,6 @@ class GroupWidget(QWidget):
                       Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
         for d in (5.0, 10.0):
             p.drawLine(QPointF(w - 5, h - 5 - d), QPointF(w - 5 - d, h - 5))
-        p.end()
 
     # ---------------------------------------------------------------- 滑鼠
     def area_at(self, pos: QPointF) -> str | None:

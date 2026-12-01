@@ -168,17 +168,24 @@ class CardShadow(QGraphicsEffect):
         self.blur = 14.0
         self.offset = 4.0
         self.color = QColor(0, 0, 0, 90)
+        self._adj = self._bounds_adjust()
+
+    def _bounds_adjust(self) -> tuple[float, float, float, float]:
+        """陰影外擴量（rect 與「外擴後下移 offset」的聯集），先算好給 boundingRectFor 用。"""
+        pad = self.blur + 2
+        return (-pad, min(0.0, -pad + self.offset), pad, max(0.0, pad + self.offset))
 
     def set_params(self, blur: float, offset: float, color: QColor) -> None:
         if (blur, offset, color) == (self.blur, self.offset, self.color):
             return
         self.blur, self.offset, self.color = blur, offset, QColor(color)
+        self._adj = self._bounds_adjust()
         self.updateBoundingRect()
         self.update()
 
     def boundingRectFor(self, rect: QRectF) -> QRectF:  # noqa: N802
-        pad = self.blur + 2
-        return rect.united(rect.adjusted(-pad, -pad, pad, pad).translated(0, self.offset))
+        # 重畫時 Qt 會對每張重疊的便利貼呼叫很多次（便利貼多時每格上萬次）：只做一次運算
+        return rect.adjusted(*self._adj)
 
     def draw(self, painter: QPainter) -> None:
         c = self.card
@@ -903,18 +910,18 @@ class NoteWidget(QWidget):
             self._margin = 0.0
         self._lifted = lifted
         self.apply_geometry()
-        self.update()
+        QWidget.update(self)          # 只是角度變了：重畫但沿用內容快取
 
     def _on_tilt(self, value) -> None:
         self._tilt = float(value)
-        self.update()
+        QWidget.update(self)          # 只是角度變了：重畫但沿用內容快取
 
     def _on_tilt_finished(self) -> None:
         if not self.dragging and self._margin:
             self._tilt = 0.0
             self._margin = 0.0
             self.apply_geometry()
-            self.update()
+            QWidget.update(self)
 
     def _update_shadow(self) -> None:
         z = self.zoom
@@ -965,23 +972,41 @@ class NoteWidget(QWidget):
         self._render_cache = None
         super().update(*args)
 
+    _PAD = 2       # 快取四周留透明邊（裝置像素），傾斜旋轉時卡片邊緣才平滑
+
     def paintEvent(self, event):  # noqa: N802
+        # 快取存「沒有傾斜」的內容：拖曳開始／放開時傾斜角度逐格變化，只旋轉點陣圖，
+        # 不必每一格重新排版文字（內容多、有 emoji 的便利貼排版很慢）。
         dpr = self.devicePixelRatioF()
-        key = (self.width(), self.height(), dpr, int(datetime.now().timestamp() // 60))
+        z = self.zoom
+        cw, ch = self.note.width * z, self.logical_h * z
+        pad = self._PAD
+        key = (round(cw * dpr), round(ch * dpr), dpr, int(datetime.now().timestamp() // 60))
         pm = getattr(self, "_render_cache", None)
         if pm is None or self._render_key != key:
-            pm = QPixmap(max(1, round(self.width() * dpr)), max(1, round(self.height() * dpr)))
+            pm = QPixmap(key[0] + 2 * pad, key[1] + 2 * pad)
             pm.setDevicePixelRatio(dpr)
             pm.fill(Qt.GlobalColor.transparent)
             pp = QPainter(pm)
+            pp.translate(pad / dpr, pad / dpr)
             self._render(pp)
             pp.end()
             self._render_cache = pm
             self._render_key = key
         _RenderBudget.touch(self, pm)
         p = QPainter(self)
-        r = event.rect()
-        p.drawPixmap(r, pm, QRectF(r.x() * dpr, r.y() * dpr, r.width() * dpr, r.height() * dpr).toRect())
+        m = self._margin * z - pad / dpr
+        if self._tilt:
+            p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+            p.setRenderHint(QPainter.RenderHint.Antialiasing)
+            p.translate(m + pad / dpr + cw / 2, m + pad / dpr + ch / 2)
+            p.rotate(self._tilt)
+            p.translate(-cw / 2 - pad / dpr, -ch / 2 - pad / dpr)
+            p.drawPixmap(QPointF(0, 0), pm)
+        else:
+            r = QRectF(event.rect())
+            src = r.translated(-m, -m)
+            p.drawPixmap(r, pm, QRectF(src.x() * dpr, src.y() * dpr, src.width() * dpr, src.height() * dpr))
         p.end()
 
     def drop_render_cache(self) -> None:
@@ -997,12 +1022,7 @@ class NoteWidget(QWidget):
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
         p.setRenderHint(QPainter.RenderHint.TextAntialiasing)
         p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
-        p.scale(self.zoom, self.zoom)
-        p.translate(self._margin, self._margin)
-        if self._tilt:
-            p.translate(w / 2, h / 2)
-            p.rotate(self._tilt)
-            p.translate(-w / 2, -h / 2)
+        p.scale(self.zoom, self.zoom)       # 不含傾斜與外擴邊距：由 paintEvent 旋轉快取
         base_opacity = 0.25 if self.dimmed else 1.0
         if n.type == "text" and getattr(self, "_collapsed_summary", None) and \
                 self._collapsed_summary[0] == self._collapsed_summary[1]:
