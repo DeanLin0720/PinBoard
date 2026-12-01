@@ -312,6 +312,16 @@ def model_points(a: Rect, b: Rect, model: dict, off_a=(0.0, 0.0), off_b=(0.0, 0.
     return pts
 
 
+def shift_model(model: dict, dx: float, dy: float) -> dict:
+    """整條路線平移（兩端一起移動時，中間各段跟著走）。c 依序是 x、y 交替（第一段方向由起點的邊決定）。"""
+    horiz = model["sa"] in (0, 2)
+    c = []
+    for v in model["c"]:
+        c.append(v + (dx if horiz else dy))
+        horiz = not horiz
+    return dict(model, c=c)
+
+
 def to_model(pts: list[tuple[float, float]]) -> dict | None:
     """把自動路線（合併過的直角折線）轉成可以調整的路線；不是直角折線時回傳 None。"""
     if len(pts) < 2:

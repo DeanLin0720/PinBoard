@@ -28,7 +28,7 @@ COLLAPSED_MIN_W = 150.0     # 收合後最窄的寬度
 MIN_W = 220.0
 MIN_H = 140.0
 RADIUS = 14.0
-DRAG_LIFT = 0.012  # 拖曳時拿起來放大的比例（群組比較大，放大比便利貼少）
+DRAG_LIFT = 0.03   # 拖曳時拿起來放大的比例（和便利貼一樣）
 
 
 class GroupShadow(QGraphicsEffect):
@@ -45,7 +45,7 @@ class GroupShadow(QGraphicsEffect):
         """t：0（沒有陰影）～1（完全拿起）。"""
         z = self.gw.zoom
         strength = 0.6 if theme.MODE == "dark" else 0.45
-        blur, off, col = 36 * z, 14 * z, QColor(0, 0, 0, round(255 * strength * t))
+        blur, off, col = 40 * z, 18 * z, QColor(0, 0, 0, round(255 * strength * t))   # 和便利貼拿起來一樣
         if (blur, off, col) == (self.blur, self.offset, self.color):
             return
         changed = (blur, off) != (self.blur, self.offset)

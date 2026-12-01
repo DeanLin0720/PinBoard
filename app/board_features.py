@@ -193,6 +193,8 @@ class LinkLayer(QWidget):
         # 路線快取：連線 id -> (兩端範圍, 障礙物範圍, 路線點, 找路範圍)
         self._routes: dict[int, tuple] = {}
         self._dirty: set[int] = set()           # 需要重新找路的連線
+        self._man_ends: dict = {}               # 自訂路線上次畫的時候兩端的位置：兩端一起移動時整條平移
+        self._man_save: set = set()             # 平移過、還沒存檔的自訂路線
         self._known: dict = {}                  # 端點／障礙物上次的範圍，用來判斷移動影響哪些路線
         self._obstacles = None                  # 一次重畫／整理裡共用的障礙物清單
         self._offs = None                       # 同一端有多條連線時，各條出入口沿邊錯開的距離
@@ -300,6 +302,19 @@ class LinkLayer(QWidget):
             return cached[2]
         self._dirty.discard(lid)
         busy = self._deadline is not None and self._busy
+        if busy and cached is not None and cached[2] and cached[0][2:] == ends[2:]:
+            (a0, c0), (a1, c1) = cached[0][:2], ends[:2]
+            dx, dy = a1[0] - a0[0], a1[1] - a0[1]
+            if all(abs(a1[i] - a0[i] - (dx, dy)[i % 2]) < 1e-6 and abs(c1[i] - c0[i] - (dx, dy)[i % 2]) < 1e-6
+                   for i in range(4)):
+                # 拖曳中兩端一起移動（拖群組）：整條路線平移，形狀不變；停下來再重新找
+                pts = [(x + dx, y + dy) for x, y in cached[2]]
+                g = cached[3]
+                self._routes[lid] = (ends, None, pts, (g[0] + dx, g[1] + dy, g[2] + dx, g[3] + dy))
+                self._stale.add(lid)
+                if not self._settle.isActive():
+                    self._settle.start()
+                return pts
         if self._deadline is not None and (time.perf_counter() > self._deadline
                                            or (busy and cached is not None and cached[0] == ends)):
             # 時間用完，或拖曳中只是旁邊的東西在動：先不找
@@ -334,6 +349,8 @@ class LinkLayer(QWidget):
 
     def reset_lanes(self) -> None:
         """換佈告欄：清掉車道登記。"""
+        self._man_ends.clear()
+        self._man_save.clear()
         self._lane_segs.clear()
         self._lane_pos = {}
         self._lane_list = []
@@ -354,6 +371,8 @@ class LinkLayer(QWidget):
         self._raw.pop(lid, None)
         self._lane_pending.discard(lid)
         self._stale.discard(lid)
+        self._man_ends.pop(lid, None)
+        self._man_save.discard(lid)
         r = self._rects.pop(lid, None)
         self._drawn.pop(lid, None)
         if r is not None:
@@ -372,6 +391,18 @@ class LinkLayer(QWidget):
             return None
         k = self.INSET
         man = getattr(b, "link_routes", {}).get(lid)
+        if man is not None:
+            cur = (ra.x(), ra.y(), rc.x(), rc.y())
+            last = self._man_ends.get(lid)
+            if last is not None and last != cur:
+                dax, day = cur[0] - last[0], cur[1] - last[1]
+                if abs(dax - (cur[2] - last[2])) < 1e-6 and abs(day - (cur[3] - last[3])) < 1e-6:
+                    man = link_route.shift_model(man, dax, day)     # 兩端一起移動（拖群組、復原）：整條跟著
+                    b.link_routes[lid] = man
+                    self._man_save.add(lid)
+                    if not self._settle.isActive():
+                        self._settle.start()
+            self._man_ends[lid] = cur
         if ra.intersects(rc):
             route = None
         elif man is not None:
@@ -751,6 +782,8 @@ class LinkLayer(QWidget):
     def route_changed(self, lid: int) -> None:
         """使用者調整（或重設）了路線：馬上重算、重畫。"""
         self._routes.pop(lid, None)
+        self._man_ends.pop(lid, None)       # 以目前兩端的位置為準，不再平移
+        self._man_save.discard(lid)
         self._stale.discard(lid)
         self._dirty.add(lid)
         self._flush()
@@ -786,6 +819,11 @@ class LinkLayer(QWidget):
             self._settle.start()
             return
         b = self.board
+        for lid in list(self._man_save):            # 跟著平移的自訂路線：停下來再存檔
+            self._man_save.discard(lid)
+            m = getattr(b, "link_routes", {}).get(lid)
+            if m is not None and lid in b.links:
+                b.storage.set_link_route(lid, m)
         sel = getattr(b, "selection", set())
         stop = time.perf_counter() + self.IDLE_BUDGET
         self._obstacles = self._offs = None
