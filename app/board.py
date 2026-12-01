@@ -567,9 +567,7 @@ class Board(BoardFeatures, QWidget):
         # 位置不可小於 (0, 0)
         if self.snap_active() and w.note.id in d["items"]:
             ax, ay = d["items"][w.note.id]           # 抓住的那張左上角對齊格點，其他一起移動
-            c = QPointF(ax + dx + w.note.width / 2, ay + dy + w.logical_h / 2)
-            if self._group_at(c) is None:            # 在群組裡由群組排列，不對齊格點
-                dx, dy = snap_value(ax + dx) - ax, snap_value(ay + dy) - ay
+            dx, dy = snap_value(ax + dx) - ax, snap_value(ay + dy) - ay
         dx = max(dx, -min(x for x, _ in d["items"].values()))
         dy = max(dy, -min(y for _, y in d["items"].values()))
         for i, (x0, y0) in d["items"].items():
@@ -1677,7 +1675,7 @@ class Board(BoardFeatures, QWidget):
         dx = delta.x() / self.zoom
         dy = delta.y() / self.zoom
         x0, y0, w0, h0 = d["rect"]
-        snap = self.snap_active() and self.parent_of(g) is None     # 子群組由上層群組排列，不對齊格點
+        snap = self.snap_active()
         if d["mode"] == "resize":
             if snap:                                   # 右下角對齊格點
                 dx, dy = snap_value(x0 + w0 + dx) - x0 - w0, snap_value(y0 + h0 + dy) - y0 - h0
