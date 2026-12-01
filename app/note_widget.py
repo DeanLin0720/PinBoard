@@ -35,7 +35,7 @@ THUMB_H = 120.0
 LINK_BOX = 36.0
 CLOSE_SIZE = 24.0
 RESIZE_W = 7.0          # 右緣調整寬度的感應區
-DRAG_TILT = -1.5   # 拖曳時傾斜角度
+DRAG_LIFT = 0.03   # 拖曳時拿起來放大的比例（不旋轉，文字保持清楚）
 LINK_THUMB_H = 120.0
 CHECK_INDENT = 24.0   # 勾選框佔的寬度
 HANDLE_EXTRA = 12.0   # 勾選項目往右縮排，讓左側的拖曳把手更好抓（把手寬 = PAD_X + 此值）
@@ -223,7 +223,7 @@ class CardShadow(QGraphicsEffect):
             if c._tilt:
                 ctr = card.center()
                 painter.translate(ctr)
-                painter.rotate(c._tilt)
+                painter.scale(1 + c._tilt, 1 + c._tilt)
                 painter.translate(-ctr)
             _nine_slice(painter, outer, pm, corner, dpr)
             painter.restore()
@@ -522,9 +522,9 @@ class NoteWidget(QWidget):
         self._file_is_dir = False
         self._press_pos = QPointF()
         self._press_event = None
-        self._tilt = 0.0      # 目前傾斜角度（度）
-        self._margin = 0.0    # 傾斜時外擴的邏輯邊距，避免旋轉後角落被裁掉
-        self._vis_off = QPointF()   # 跟著群組一起傾斜時，繞群組中心旋轉造成的畫面位移（邏輯座標）
+        self._tilt = 0.0      # 拖曳時拿起來放大的比例（0 = 原尺寸）
+        self._margin = 0.0    # 放大時外擴的邏輯邊距，避免放大後邊緣被裁掉
+        self._vis_off = QPointF()   # 跟著群組一起放大時，以群組中心放大造成的畫面位移（邏輯座標）
         self._lifted = False        # 所在群組正被拖曳（陰影加大）
         self._tilt_anim = QVariantAnimation(self)
         self._tilt_anim.setDuration(140)
@@ -949,27 +949,29 @@ class NoteWidget(QWidget):
             return
         self.dragging = on
         if on:
-            # 依卡片尺寸算出旋轉後需要的外擴空間
-            rad = math.radians(abs(DRAG_TILT))
-            self._margin = math.ceil(max(self.note.width, self.logical_h) * math.sin(rad) / 2) + 3
+            # 依卡片尺寸算出放大後需要的外擴空間
+            self._margin = self._lift_margin(DRAG_LIFT)
             self.apply_geometry()
         else:
             self._update_shadow()
         self._tilt_anim.stop()
         self._tilt_anim.setStartValue(self._tilt)
-        self._tilt_anim.setEndValue(DRAG_TILT if on else 0.0)
+        self._tilt_anim.setEndValue(DRAG_LIFT if on else 0.0)
         self._tilt_anim.start()
         self.update()
 
+    def _lift_margin(self, amount: float) -> float:
+        return math.ceil(max(self.note.width, self.logical_h) * abs(amount) / 2) + 3
+
     def set_outer_tilt(self, angle: float, offset: QPointF) -> None:
-        """所在群組被拖曳時跟著一起傾斜：angle 是角度，offset 是繞群組中心旋轉造成的位移。"""
+        """所在群組被拖曳時跟著一起拿起來：angle 是放大比例，offset 是以群組中心放大造成的位移。"""
         if self.dragging:
             return
         self._tilt = angle
         self._vis_off = QPointF(offset)
         lifted = bool(angle)
         if lifted:
-            need = math.ceil(max(self.note.width, self.logical_h) * math.sin(math.radians(abs(DRAG_TILT))) / 2) + 3
+            need = self._lift_margin(angle)
             self._margin = max(self._margin, need)
         else:
             self._margin = 0.0
@@ -1037,10 +1039,10 @@ class NoteWidget(QWidget):
         self._render_cache = None
         super().update(*args)
 
-    _PAD = 2       # 快取四周留透明邊（裝置像素），傾斜旋轉時卡片邊緣才平滑
+    _PAD = 2       # 快取四周留透明邊（裝置像素），放大貼圖時卡片邊緣才平滑
 
     def paintEvent(self, event):  # noqa: N802
-        # 快取存「沒有傾斜」的內容：拖曳開始／放開時傾斜角度逐格變化，只旋轉點陣圖，
+        # 快取存「沒有放大」的內容：拖曳開始／放開時放大比例逐格變化，只縮放點陣圖，
         # 不必每一格重新排版文字（內容多、有 emoji 的便利貼排版很慢）。
         dpr = self.devicePixelRatioF()
         z = self.zoom
@@ -1065,7 +1067,7 @@ class NoteWidget(QWidget):
             p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
             p.setRenderHint(QPainter.RenderHint.Antialiasing)
             p.translate(m + pad / dpr + cw / 2, m + pad / dpr + ch / 2)
-            p.rotate(self._tilt)
+            p.scale(1 + self._tilt, 1 + self._tilt)
             p.translate(-cw / 2 - pad / dpr, -ch / 2 - pad / dpr)
             p.drawPixmap(QPointF(0, 0), pm)
         else:
@@ -1087,7 +1089,7 @@ class NoteWidget(QWidget):
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
         p.setRenderHint(QPainter.RenderHint.TextAntialiasing)
         p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
-        p.scale(self.zoom, self.zoom)       # 不含傾斜與外擴邊距：由 paintEvent 旋轉快取
+        p.scale(self.zoom, self.zoom)       # 不含放大與外擴邊距：由 paintEvent 縮放快取
         base_opacity = 0.25 if self.dimmed else 1.0
         if n.type == "text" and getattr(self, "_collapsed_summary", None) and \
                 self._collapsed_summary[0] == self._collapsed_summary[1]:

@@ -1497,7 +1497,7 @@ class Board(BoardFeatures, QWidget):
             return
         d["moved"] = True
         if d["mode"] == "move":
-            g.set_lifted(True, d["items"], d["kids"])      # 整組微微傾斜，和拖曳便利貼一致
+            g.set_lifted(True, d["items"], d["kids"])      # 整組微微放大（拿起來），和拖曳便利貼一致
         dx = delta.x() / self.zoom
         dy = delta.y() / self.zoom
         x0, y0, w0, h0 = d["rect"]

@@ -28,11 +28,11 @@ COLLAPSED_MIN_W = 150.0     # 收合後最窄的寬度
 MIN_W = 220.0
 MIN_H = 140.0
 RADIUS = 14.0
-DRAG_TILT = -1.5   # 拖曳時傾斜角度（和便利貼一致）
+DRAG_LIFT = 0.012  # 拖曳時拿起來放大的比例（群組比較大，放大比便利貼少）
 
 
 class GroupShadow(QGraphicsEffect):
-    """拖曳群組時框的陰影：只畫在框外（群組底色半透明，框內不要被陰影弄暗），跟著傾斜一起轉。"""
+    """拖曳群組時框的陰影：只畫在框外（群組底色半透明，框內不要被陰影弄暗），跟著一起放大。"""
 
     def __init__(self, gw: "GroupWidget"):
         super().__init__(gw)
@@ -75,7 +75,7 @@ class GroupShadow(QGraphicsEffect):
             if tilt:
                 ctr = box.center()
                 painter.translate(ctr)
-                painter.rotate(tilt)
+                painter.scale(1 + tilt, 1 + tilt)
                 painter.translate(-ctr)
             clip = QPainterPath()
             clip.setFillRule(Qt.FillRule.OddEvenFill)
@@ -107,13 +107,13 @@ class GroupWidget(QWidget):
         self._anim_from = QRectF()
         self._anim_to = QRectF()
         self._edit_cancel = False
-        # 拖曳時整組傾斜（群組框與框內便利貼一起轉）
+        # 拖曳時整組拿起來（群組框與框內便利貼一起放大）
         self._tilt = 0.0
         self._margin = 0.0
         self._lifted = False
         self._tilt_members: list[int] = []
         self._tilt_kids: list[int] = []
-        self._outer_tilt = 0.0           # 上層群組拖曳時跟著轉的角度與位移
+        self._outer_tilt = 0.0           # 上層群組拖曳時跟著放大的比例與位移
         self._outer_off = QPointF()
         self._tilt_anim = QVariantAnimation(self)
         self._tilt_anim.setDuration(140)
@@ -186,13 +186,12 @@ class GroupWidget(QWidget):
         super().hideEvent(e)
         self._links_dirty()
 
-    # ---------------------------------------------------------------- 拖曳傾斜
+    # ---------------------------------------------------------------- 拖曳時拿起來
     def _tilt_margin(self) -> float:
-        rad = math.radians(abs(DRAG_TILT))
-        return math.ceil(max(self.visual_width(), self.visual_height()) * math.sin(rad) / 2) + 3
+        return math.ceil(max(self.visual_width(), self.visual_height()) * DRAG_LIFT / 2) + 3
 
     def set_lifted(self, on: bool, member_ids=(), kid_ids=()) -> None:
-        """拖曳群組時整組（含子群組）微微傾斜，放開後轉回來。"""
+        """拖曳群組時整組（含子群組）微微放大、陰影加深，像拿起來；放開後落回原尺寸。"""
         if on == self._lifted:
             return
         self._lifted = on
@@ -205,14 +204,14 @@ class GroupWidget(QWidget):
             self.apply_geometry()
         self._tilt_anim.stop()
         self._tilt_anim.setStartValue(self._tilt)
-        self._tilt_anim.setEndValue(DRAG_TILT if on else 0.0)
+        self._tilt_anim.setEndValue(DRAG_LIFT if on else 0.0)
         self._tilt_anim.start()
 
     def _on_tilt(self, value) -> None:
         self._tilt = float(value)
         eff = self.graphicsEffect()
         if isinstance(eff, GroupShadow):
-            eff.set_strength(self._tilt / DRAG_TILT)
+            eff.set_strength(self._tilt / DRAG_LIFT)
         self._sync_members()
         self.update()
 
@@ -228,29 +227,26 @@ class GroupWidget(QWidget):
             self.update()
 
     def _sync_members(self) -> None:
-        """框內便利貼用同樣角度、繞群組中心旋轉後的位置。"""
+        """框內便利貼用同樣比例、以群組中心放大後的位置。"""
         notes = getattr(self.board, "notes", {})
         center = self.logical_rect().center()
-        a = math.radians(self._tilt)
-        ca, sa = math.cos(a), math.sin(a)
+        k = self._tilt
         for nid in self._tilt_members:
             w = notes.get(nid)
             if w is None:
                 continue
             v = w.logical_rect().center() - center
-            off = QPointF(v.x() * ca - v.y() * sa - v.x(), v.x() * sa + v.y() * ca - v.y())
-            w.set_outer_tilt(self._tilt, off if self._tilt else QPointF())
+            w.set_outer_tilt(self._tilt, QPointF(v.x() * k, v.y() * k) if self._tilt else QPointF())
         groups = getattr(self.board, "groups", {})
         for gid in self._tilt_kids:
             c = groups.get(gid)
             if c is None:
                 continue
             v = c.logical_rect().center() - center
-            off = QPointF(v.x() * ca - v.y() * sa - v.x(), v.x() * sa + v.y() * ca - v.y())
-            c.set_outer_tilt(self._tilt, off if self._tilt else QPointF())
+            c.set_outer_tilt(self._tilt, QPointF(v.x() * k, v.y() * k) if self._tilt else QPointF())
 
     def set_outer_tilt(self, angle: float, off: QPointF) -> None:
-        """子群組：上層群組拖曳傾斜時，用同樣角度繞上層群組中心轉（off 是框中心的位移）。"""
+        """子群組：上層群組拖曳時，用同樣比例以上層群組中心放大（off 是框中心的位移）。"""
         self._outer_tilt = angle
         self._outer_off = QPointF(off) if angle else QPointF()
         if not self._lifted:
@@ -261,7 +257,7 @@ class GroupWidget(QWidget):
                 if not isinstance(eff, GroupShadow):
                     eff = GroupShadow(self)
                     self.setGraphicsEffect(eff)
-                eff.set_strength(0.8 * angle / DRAG_TILT)
+                eff.set_strength(0.8 * angle / DRAG_LIFT)
             elif isinstance(eff, GroupShadow):
                 self.setGraphicsEffect(None)
         self.apply_geometry()
@@ -316,10 +312,10 @@ class GroupWidget(QWidget):
             self.update()
 
     # ---------------------------------------------------------------- 繪製
-    _PAD = 2       # 快取四周留透明邊（裝置像素），傾斜旋轉時邊緣才平滑
+    _PAD = 2       # 快取四周留透明邊（裝置像素），放大貼圖時邊緣才平滑
 
     def paintEvent(self, e):  # noqa: N802
-        # 群組框畫成點陣圖快取（不含傾斜）：拖曳便利貼經過、拖動整個群組時只貼圖或旋轉貼圖，
+        # 群組框畫成點陣圖快取（不含放大）：拖曳便利貼經過、拖動整個群組時只貼圖或放大貼圖，
         # 不必每一格重畫半透明的大圓角框與標題。外觀有關的狀態都放進 key，變了才重畫。
         g = self.group
         dpr = self.devicePixelRatioF()
@@ -345,7 +341,7 @@ class GroupWidget(QWidget):
             p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
             p.setRenderHint(QPainter.RenderHint.Antialiasing)
             p.translate(m + pad / dpr + cw / 2, m + pad / dpr + ch / 2)
-            p.rotate(tilt)
+            p.scale(1 + tilt, 1 + tilt)
             p.translate(-cw / 2 - pad / dpr, -ch / 2 - pad / dpr)
             p.drawPixmap(QPointF(0, 0), pm)
         else:

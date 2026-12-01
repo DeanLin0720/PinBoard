@@ -151,7 +151,7 @@ python main.py
 main.py              進入點
 app/main_window.py   主視窗、頂部工具列、快捷鍵、設定保存
 app/board.py         佈告欄畫布（點格背景、拖曳、篩選、縮放）、浮動篩選列／提示列
-app/note_widget.py   便利貼卡片（自行繪製，支援縮放、拖曳傾斜）
+app/note_widget.py   便利貼卡片（自行繪製，支援縮放、拖曳時拿起來的效果）
 app/group_widget.py  群組框
 app/link_preview.py  網址預覽抓取（QtNetwork）
 app/note_editor.py   編輯對話框（含標籤、提醒）
