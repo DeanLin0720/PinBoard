@@ -449,6 +449,10 @@ class GroupWidget(QWidget):
         if e.button() == Qt.MouseButton.LeftButton and area and self.board.finish_link(self):
             e.accept()      # 連線模式：點群組標題列完成連線
             return
+        if e.button() == Qt.MouseButton.LeftButton and area and self.board.link_press_at(e.globalPosition()):
+            self._link_drag = True          # 按在連線端點上：拖曳改出入口
+            e.accept()
+            return
         if e.button() == Qt.MouseButton.LeftButton and area == "toggle":
             self.board.toggle_group(self)
             e.accept()
@@ -466,6 +470,10 @@ class GroupWidget(QWidget):
         e.ignore()   # 交給佈告欄
 
     def mouseMoveEvent(self, e):  # noqa: N802
+        if getattr(self, "_link_drag", False):
+            self.board.link_move_at(e.globalPosition())
+            e.accept()
+            return
         if self.dragging:
             self.board.group_drag_move(self, e)
             e.accept()
@@ -476,6 +484,11 @@ class GroupWidget(QWidget):
             e.ignore()
 
     def mouseReleaseEvent(self, e):  # noqa: N802
+        if getattr(self, "_link_drag", False) and e.button() == Qt.MouseButton.LeftButton:
+            self._link_drag = False
+            self.board.link_release_at(e.globalPosition())
+            e.accept()
+            return
         if self.dragging and e.button() == Qt.MouseButton.LeftButton:
             self.dragging = False
             self.board.group_release(self, e)

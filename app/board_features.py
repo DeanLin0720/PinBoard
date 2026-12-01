@@ -155,6 +155,17 @@ def _edge_point(r: QRectF, toward: QPointF) -> QPointF:
     return QPointF(c.x() + dx * s, c.y() + dy * s)
 
 
+class _GlobalPos:
+    """把螢幕座標包成拖曳連線程式要的游標位置（佈告欄座標）。"""
+
+    def __init__(self, gpos, board):
+        self._g = QPointF(gpos)
+        self._b = board
+
+    def position(self) -> QPointF:
+        return QPointF(self._b.mapFromGlobal(self._g))
+
+
 class LinkLayer(QWidget):
     """畫便利貼之間的箭頭：在便利貼上方（群組內便利貼間距小，畫在下面會被擋住），不攔截滑鼠。
     路線是直角折線，繞過其他便利貼與收合的群組（見 link_route）；找不到路時才畫直線。
@@ -167,6 +178,7 @@ class LinkLayer(QWidget):
     BUSY = 0.12       # 上次移動後這段時間內算「連續移動中」（秒）
     SETTLE = 150      # 停下來多久後把所有路線重新找好（毫秒）
     SPREAD = 12.0     # 同一端多條連線的出入口間距
+    LANE = 10.0       # 好幾條連線走同一條通道時，並排的間距（各走一條「車道」，不疊在一起）
 
     def __init__(self, board):
         super().__init__(board)
@@ -197,6 +209,18 @@ class LinkLayer(QWidget):
         self._settle.setSingleShot(True)
         self._settle.setInterval(self.SETTLE)
         self._settle.timeout.connect(self._settle_now)
+        # 車道：同一條直線上重疊的路段（例如都走兩張便利貼縫隙的正中間）並排錯開。
+        # 記錄每條自動路線中間各段在哪條線上；有變動時，同一條線上的其他連線要重新錯開。
+        self._lane_segs: dict[int, tuple] = {}     # 連線 id -> ((是否水平, 座標, 起, 迄) 或 None, ...)
+        self._lane_pos: dict = {}                  # (連線 id, 段) -> 分配到的車道位置
+        self._lane_list: list = []                 # 並排的通道（給排列加寬縫隙用）
+        self._lanes_dirty = False
+        self._renudge: set[int] = set()            # 車道變了、要重畫（不用重新找路）的連線
+        self._lane_pending: set[int] = set()       # 拖曳中算的路線還沒登記車道：停下來再登記
+        self._gapcheck = QTimer(self)              # 車道穩定後檢查便利貼之間的縫隙夠不夠寬
+        self._gapcheck.setSingleShot(True)
+        self._gapcheck.setInterval(300)
+        self._gapcheck.timeout.connect(self._check_gaps)
 
     # ------------------------------------------------------------ 找路
     @staticmethod
@@ -302,6 +326,33 @@ class LinkLayer(QWidget):
         return pts
 
     def _segment(self, lid: int, s, d, sel=()):
+        seg = self._segment_inner(lid, s, d, sel)
+        if seg is None and lid in self._lane_segs:
+            self._register(lid, None)           # 不畫了（端點刪除、隱藏）：讓出車道
+        return seg
+
+    def reset_lanes(self) -> None:
+        """換佈告欄：清掉車道登記。"""
+        self._lane_segs.clear()
+        self._lane_pos = {}
+        self._lane_list = []
+        self._lanes_dirty = False
+        self._lane_pending.clear()
+        self._renudge.clear()
+
+    def forget(self, lid: int) -> None:
+        """連線刪除：清掉快取與車道。"""
+        self._register(lid, None)
+        self._routes.pop(lid, None)
+        self._raw.pop(lid, None)
+        self._lane_pending.discard(lid)
+        self._stale.discard(lid)
+        r = self._rects.pop(lid, None)
+        self._drawn.pop(lid, None)
+        if r is not None:
+            self.update(r)
+
+    def _segment_inner(self, lid: int, s, d, sel=()):
         b = self.board
         a, c = b.link_end(s), b.link_end(d)
         if a is None or c is None:
@@ -322,6 +373,17 @@ class LinkLayer(QWidget):
                 self._rt(ra), self._rt(rc), man, offs.get((lid, s), (0.0, 0.0)), offs.get((lid, d), (0.0, 0.0))))
         else:
             route = self._route(lid, s, d, ra, rc)
+        if man is None and route and not ra.intersects(rc):
+            if time.perf_counter() - self._last_move >= self.BUSY:
+                self._register(lid, route)
+                self._lane_pending.discard(lid)
+            else:                                   # 拖曳中路線一直變：停下來再登記
+                self._lane_pending.add(lid)
+                if not self._settle.isActive():
+                    self._settle.start()
+            route = self._nudge(lid, route)
+        elif lid in self._lane_segs:
+            self._register(lid, None)
         if route and len(route) >= 2:
             self._raw[lid] = route
         else:
@@ -336,6 +398,153 @@ class LinkLayer(QWidget):
         sg = getattr(b, "selected_group", None)
         hot = s in sel or d in sel or (sg is not None and ("g", sg) in (s, d)) or lid == self._hover
         return (lid, pts[0], pts[-1], theme.note_colors(b.link_color(s))["ac"], hot, pts)
+
+    # ------------------------------------------------------------ 車道
+    # 好幾條連線走同一個縫隙時（路線差不到幾像素、看起來疊在一起），並排錯開：每條一個車道，
+    # 車道以縫隙正中間為中心排開。記錄每條自動路線中間各段的位置，有變動時重新分配車道。
+    LANE_NEAR = 8.0   # 平行、範圍重疊、距離小於這個的路段算同一束
+
+    @staticmethod
+    def _lane_keys(pts) -> list:
+        """路線中間各段（不含接到兩端的第一段、最後一段）：[(是否水平, 座標, 起, 迄)]，依段的順序。"""
+        out = []
+        for i in range(1, len(pts) - 2):
+            a, c = pts[i], pts[i + 1]
+            if abs(a[1] - c[1]) < 1e-6 and abs(a[0] - c[0]) > 1e-6:
+                out.append((True, a[1], min(a[0], c[0]), max(a[0], c[0])))
+            elif abs(a[0] - c[0]) < 1e-6 and abs(a[1] - c[1]) > 1e-6:
+                out.append((False, a[0], min(a[1], c[1]), max(a[1], c[1])))
+            else:
+                out.append(None)
+        return out
+
+    def _register(self, lid: int, pts) -> None:
+        segs = tuple(self._lane_keys(pts)) if pts and len(pts) >= 4 else ()
+        if not any(segs):
+            segs = ()
+        if self._lane_segs.get(lid, ()) == segs:
+            return
+        if segs:
+            self._lane_segs[lid] = segs
+        else:
+            self._lane_segs.pop(lid, None)
+        self._lanes_dirty = True
+        self._gapcheck.start()
+        if not self._flush_queued:
+            self._flush_queued = True
+            QTimer.singleShot(0, self._flush)
+
+    def _assign_lanes(self) -> None:
+        """重新分配車道：平行又靠很近的路段分成一束，一束裡依位置排好，以縫隙中間為中心每條隔 LANE。"""
+        self._lanes_dirty = False
+        items = [(h, c, lo, hi, lid, i) for lid, segs in self._lane_segs.items()
+                 for i, sg in enumerate(segs) if sg is not None for h, c, lo, hi in (sg,)]
+        pos: dict = {}
+        clusters = []
+        for horiz in (True, False):
+            group = sorted((t for t in items if t[0] == horiz), key=lambda t: t[1])
+            n = len(group)
+            parent = list(range(n))
+
+            def find(k):
+                while parent[k] != k:
+                    parent[k] = parent[parent[k]]
+                    k = parent[k]
+                return k
+            for a in range(n):
+                for c in range(a + 1, n):
+                    if group[c][1] - group[a][1] >= self.LANE_NEAR:
+                        break
+                    if group[a][2] < group[c][3] - 0.5 and group[c][2] < group[a][3] - 0.5:
+                        parent[find(c)] = find(a)
+            comps: dict = {}
+            for k in range(n):
+                comps.setdefault(find(k), []).append(group[k])
+            for comp in comps.values():
+                if len(comp) < 2:
+                    continue
+                lo, hi = min(t[2] for t in comp), max(t[3] for t in comp)
+                center = self._channel_center(horiz, comp, lo, hi)
+                order = sorted(comp, key=lambda t: (t[1], t[4], t[5]))
+                m = len(order)
+                for k, t in enumerate(order):
+                    pos[(t[4], t[5])] = center + (k - (m - 1) / 2) * self.LANE
+                clusters.append((horiz, center, lo, hi, m))
+        old = getattr(self, "_lane_pos", {})
+        self._lane_pos = pos
+        self._lane_list = clusters
+        for key in set(old) | set(pos):
+            if old.get(key) != pos.get(key) and key[0] in self.board.links:
+                self._renudge.add(key[0])
+        if self._renudge and not self._flush_queued:
+            self._flush_queued = True
+            QTimer.singleShot(0, self._flush)
+
+    def _channel_center(self, horiz: bool, comp, lo: float, hi: float) -> float:
+        """這一束路段所在縫隙的正中間（兩旁最近的便利貼之間）；找不到兩旁時用路段的平均位置。"""
+        mean = sum(t[1] for t in comp) / len(comp)
+        a_lo, a_hi = min(t[1] for t in comp), max(t[1] for t in comp)
+        before = after = None
+        saved, self._obstacles = self._obstacles, None
+        for _key, r in self._obstacle_list():
+            if horiz:
+                if r[0] >= hi or r[2] <= lo:
+                    continue
+                if r[3] <= a_lo + 0.5:
+                    before = r[3] if before is None else max(before, r[3])
+                elif r[1] >= a_hi - 0.5:
+                    after = r[1] if after is None else min(after, r[1])
+            else:
+                if r[1] >= hi or r[3] <= lo:
+                    continue
+                if r[2] <= a_lo + 0.5:
+                    before = r[2] if before is None else max(before, r[2])
+                elif r[0] >= a_hi - 0.5:
+                    after = r[0] if after is None else min(after, r[0])
+        self._obstacles = saved
+        if before is not None and after is not None and after - before < 400:
+            return (before + after) / 2
+        return mean
+
+    def _nudge(self, lid: int, pts):
+        """依分配好的車道移動路線中間各段。"""
+        segs = self._lane_segs.get(lid)
+        if not segs:
+            return pts
+        if getattr(self, "_lanes_dirty", False):
+            self._assign_lanes()
+        if tuple(self._lane_keys(pts)) != segs:
+            return pts                  # 路線還沒登記（拖曳中）：先不錯開
+        lanes = self._lane_pos
+        out = None
+        for j, sg in enumerate(segs):
+            v = lanes.get((lid, j)) if sg is not None else None
+            if v is None or abs(v - sg[1]) < 1e-6:
+                continue
+            if out is None:
+                out = [tuple(q) for q in pts]
+            i = j + 1
+            if sg[0]:
+                out[i] = (out[i][0], v)
+                out[i + 1] = (out[i + 1][0], v)
+            else:
+                out[i] = (v, out[i][1])
+                out[i + 1] = (v, out[i + 1][1])
+        return pts if out is None else out
+
+    def lane_clusters(self) -> list:
+        """好幾條連線並排的通道：[(是否水平, 中心座標, 起, 迄, 條數)]（只列 2 條以上的）。"""
+        if getattr(self, "_lanes_dirty", False):
+            self._assign_lanes()
+        return list(getattr(self, "_lane_list", []))
+
+    def _check_gaps(self) -> None:
+        if self._stale or time.perf_counter() - self._last_move < self.BUSY or self._flush_queued:
+            self._gapcheck.start()
+            return
+        check = getattr(self.board, "check_link_gaps", None)
+        if check is not None:
+            check()
 
     @staticmethod
     def _push_in(p: QPointF, nxt: QPointF, k: float) -> QPointF:
@@ -408,7 +617,9 @@ class LinkLayer(QWidget):
     def _flush(self) -> None:
         """一次處理這段時間內需要重新找路的連線：重畫舊位置與新位置。"""
         self._flush_queued = False
-        if not self._dirty:
+        if self._lanes_dirty:
+            self._assign_lanes()
+        if not self._dirty and not self._renudge:
             return
         b = self.board
         sel = getattr(b, "selection", set())
@@ -417,6 +628,9 @@ class LinkLayer(QWidget):
         for lid in list(self._dirty):
             self._redo(lid, sel)
             self._dirty.discard(lid)
+        for lid in list(self._renudge):
+            self._renudge.discard(lid)
+            self._redo(lid, sel)
         self._obstacles = self._offs = None
 
     def _redo(self, lid: int, sel) -> None:
@@ -426,6 +640,7 @@ class LinkLayer(QWidget):
         if pair is None:
             self._routes.pop(lid, None)
             self._drawn.pop(lid, None)
+            self._register(lid, None)
             if old is not None:
                 self.update(self._rects.pop(lid))
             return
@@ -463,6 +678,39 @@ class LinkLayer(QWidget):
                     best = (dist, lid, horiz)
         return None if best is None else (best[1], best[2])
 
+    def hit_end(self, lp: QPointF, tol: float):
+        """邏輯座標 lp 附近的連線端點：(連線 id, 0 起點／1 終點)；沒有回傳 None。"""
+        best = None
+        for lid in self._drawn:
+            pts = self._raw.get(lid)
+            if lid not in self.board.links or not pts or len(pts) < 2:
+                continue
+            for end, (x, y) in ((0, pts[0]), (1, pts[-1])):
+                dist = math.hypot(lp.x() - x, lp.y() - y)
+                if dist <= tol and (best is None or dist < best[0]):
+                    best = (dist, lid, end)
+        return None if best is None else (best[1], best[2])
+
+    def route_ports(self, lid: int, side_a: int, off_a, side_b: int | None, off_b):
+        """指定出入口的直角路線（繞過中間的便利貼）；off_a／off_b 為 None 時用自動錯開的位置。"""
+        b = self.board
+        s, d = b.links[lid]
+        ra, rc = self._rt(b.link_end(s).logical_rect()), self._rt(b.link_end(d).logical_rect())
+        self._offs = None
+        offs = self._port_offsets()
+        oa = (off_a, off_a) if off_a is not None else offs.get((lid, s), (0.0, 0.0))
+        oc = (off_b, off_b) if off_b is not None else offs.get((lid, d), (0.0, 0.0))
+        reg = link_route.region(ra, rc)
+        self._obstacles = None
+        obs = [r for key, r in self._obstacle_list()
+               if key != s and key != d and self._overlap(r, reg)
+               and not (self._contains(ra, r) or self._contains(rc, r) or self._contains(r, ra) or self._contains(r, rc))]
+        self._obstacles = None
+        pts = link_route.route(ra, rc, obs, oa, oc, side_a, side_b)
+        if pts is None:
+            pts = link_route.route(ra, rc, [], oa, oc, side_a, side_b)
+        return pts
+
     def route_info(self, lid: int):
         """(起點範圍, 終點範圍, 起點偏移, 終點偏移, 路線) 給拖曳用；不是直角路線時回傳 None。"""
         b = self.board
@@ -481,8 +729,11 @@ class LinkLayer(QWidget):
             model = link_route.to_model(raw) if raw else None
         if model is None:
             return None
-        return (self._rt(a.logical_rect()), self._rt(c.logical_rect()), oa, oc,
-                {"sa": model["sa"], "sb": model["sb"], "c": [round(v, 1) for v in model["c"]]})
+        out = {"sa": model["sa"], "sb": model["sb"], "c": [round(v, 1) for v in model["c"]]}
+        for k in ("pa", "pb"):
+            if model.get(k) is not None:
+                out[k] = model[k]
+        return (self._rt(a.logical_rect()), self._rt(c.logical_rect()), oa, oc, out)
 
     def route_changed(self, lid: int) -> None:
         """使用者調整（或重設）了路線：馬上重算、重畫。"""
@@ -501,7 +752,13 @@ class LinkLayer(QWidget):
         self._flush()
 
     def _paint_handles(self, p: QPainter, pts, col: QColor, z: float) -> None:
-        """滑過連線時，每一段中間畫一個小把手：提示可以拖曳調整。"""
+        """滑過連線時，每一段中間畫一個小把手：提示可以拖曳調整；兩端畫空心圓：拖曳可改出入口。"""
+        p.setPen(QPen(col, 2))
+        p.setBrush(self._halo())
+        r = 5.0 * max(z, 0.7)
+        raw = self._raw.get(self._hover) or [(pts[0].x(), pts[0].y()), (pts[-1].x(), pts[-1].y())]
+        for q in (raw[0], raw[-1]):         # 畫在邊上（不是伸進便利貼裡的端點）
+            p.drawEllipse(QPointF(q[0] * z, q[1] * z), r, r)
         p.setPen(QPen(self._halo(), 2))
         p.setBrush(col)
         for a, c in zip(pts, pts[1:]):
@@ -529,6 +786,11 @@ class LinkLayer(QWidget):
                 self._dirty.add(lid)
             self._redo(lid, sel)
             self._dirty.discard(lid)
+        if not self._stale:
+            for lid in list(self._lane_pending):      # 路線沒變、只是還沒登記車道：用快取的路線登記
+                self._lane_pending.discard(lid)
+                if lid in b.links:
+                    self._redo(lid, sel)
         self._obstacles = self._offs = None
 
     def pending_moved(self) -> None:
@@ -1146,6 +1408,7 @@ class BoardFeatures:
     # ------------------------------------------------------------ 連線
     def load_links(self) -> None:
         self.links = {lid: (s, d) for lid, s, d in self.storage.all_links()}
+        self.link_layer.reset_lanes()
         self.link_routes = {lid: r for lid, r in self.storage.link_routes().items() if lid in self.links}
         self.link_layer.setGeometry(0, 0, self.width(), self.height())
         self.link_layer.update()
@@ -1230,7 +1493,13 @@ class BoardFeatures:
         """滑鼠在空白處移動：停在連線上時顯示把手與上下／左右箭頭游標。回傳是否停在連線上。"""
         if self._link_from is not None or self._link_drag is not None or not self.links:
             return False
-        hit = self.link_layer.hit(self.to_logical(pos), self._link_tol())
+        lp = self.to_logical(pos)
+        end = self.link_layer.hit_end(lp, self._link_tol() * 1.4)
+        if end is not None:
+            self.link_layer.set_hover(end[0])
+            self.setCursor(Qt.CursorShape.SizeAllCursor)
+            return True
+        hit = self.link_layer.hit(lp, self._link_tol())
         if hit is None:
             if self.link_layer._hover is not None:
                 self.link_layer.set_hover(None)
@@ -1240,11 +1509,42 @@ class BoardFeatures:
         self.setCursor(Qt.CursorShape.SizeVerCursor if hit[1] else Qt.CursorShape.SizeHorCursor)
         return True
 
-    def link_press(self, e) -> bool:
-        """在連線上按下左鍵：開始拖曳那一段。"""
+    def link_press_at(self, gpos) -> bool:
+        """便利貼或群組標題列上按下（連線端點在邊上，一半蓋在便利貼上）：按在端點上就開始拖曳端點。"""
+        return self.link_press(_GlobalPos(gpos, self), ends_only=True)
+
+    def link_end_at(self, gpos) -> bool:
+        """滑鼠在便利貼上、停在連線端點附近：強調那條連線。回傳是否在端點上。"""
+        if not self.links or self._link_drag is not None:
+            return False
+        end = self.link_layer.hit_end(self.to_logical(QPointF(self.mapFromGlobal(QPointF(gpos)))), self._link_tol() * 1.4)
+        self.link_layer.set_hover(end[0] if end is not None else None)
+        return end is not None
+
+    def link_move_at(self, gpos) -> None:
+        if self._link_drag is not None:
+            self.link_drag_move(_GlobalPos(gpos, self))
+
+    def link_release_at(self, gpos) -> None:
+        self.link_release(_GlobalPos(gpos, self))
+
+    def link_press(self, e, ends_only: bool = False) -> bool:
+        """在連線上按下左鍵：開始拖曳那一段（或端點）。"""
         if not self.links:
             return False
         lp = self.to_logical(e.position())
+        end = self.link_layer.hit_end(lp, self._link_tol() * 1.4)
+        if end is not None:
+            lid = end[0]
+            info = self.link_layer.route_info(lid)
+            if info is not None:
+                old = self.link_routes.get(lid)
+                self._link_drag = {"lid": lid, "end": end[1], "model": info[4], "start": lp, "moved": False,
+                                   "port": None, "old": None if old is None else dict(old, c=list(old["c"]))}
+                self.link_layer.set_hover(lid)
+                return True
+        if ends_only:
+            return False
         hit = self.link_layer.hit(lp, self._link_tol())
         if hit is None:
             return False
@@ -1276,9 +1576,47 @@ class BoardFeatures:
         self.link_layer.set_hover(lid)
         return True
 
+    def _link_end_move(self, d: dict, lp: QPointF) -> None:
+        """拖曳連線端點：吸到那一端便利貼（群組）最近的邊，重新找一條從那裡出去的路線。"""
+        lid = d["lid"]
+        pair = self.links.get(lid)
+        if pair is None:
+            return
+        w = self.link_end(pair[d["end"]])
+        if w is None:
+            return
+        r = w.logical_rect()
+        side, off = link_route.nearest_port((r.left(), r.top(), r.right(), r.bottom()), (lp.x(), lp.y()))
+        if d["port"] == (side, off):
+            return
+        d["port"] = (side, off)
+        m = d["model"]
+        if d["end"] == 0:
+            other = m["sb"] if m.get("pb") is not None or d["old"] is not None else None
+            pts = self.link_layer.route_ports(lid, side, off, other, m.get("pb"))
+        else:
+            other = m["sa"] if m.get("pa") is not None or d["old"] is not None else None
+            pts = self.link_layer.route_ports(lid, other, m.get("pa"), side, off)
+        new = link_route.to_model(pts) if pts else None
+        if new is None:
+            return
+        for k in ("pa", "pb"):
+            if m.get(k) is not None:
+                new[k] = m[k]
+        new["pa" if d["end"] == 0 else "pb"] = off
+        new["c"] = [round(v, 1) for v in new["c"]]
+        self.link_routes[lid] = new
+        self.link_layer.route_changed(lid)
+
     def link_drag_move(self, e) -> None:
         d = self._link_drag
         lp = self.to_logical(e.position())
+        if d.get("end") is not None:
+            if not d["moved"] and (lp - d["start"]).manhattanLength() * self.zoom < 3:
+                return
+            d["moved"] = True
+            self._link_end_move(d, lp)
+            return
         delta = lp.y() - d["start"].y() if d["horiz"] else lp.x() - d["start"].x()
         if not d["moved"] and abs(delta) * self.zoom < 3:
             return
@@ -1299,7 +1637,7 @@ class BoardFeatures:
             c = [link_route.stub_coord(pts[0], m["sa"]), val] + c
         else:
             c = c + [val, link_route.stub_coord(pts[-1], m["sb"])]
-        self.link_routes[d["lid"]] = {"sa": m["sa"], "sb": m["sb"], "c": c}
+        self.link_routes[d["lid"]] = dict(m, c=c)      # 保留使用者選的出入口（pa／pb）
         self.link_layer.route_changed(d["lid"])
 
     def link_release(self, e) -> bool:
@@ -1310,7 +1648,8 @@ class BoardFeatures:
         if d["moved"] and lid in self.links:
             self.storage.set_link_route(lid, self.link_routes.get(lid))
             self._undo.append({"kind": "link_route", "lid": lid, "old": d["old"]})
-            self.undoable.emit("已調整連線路線（右鍵連線可「重設路線」）")
+            self.undoable.emit("已調整連線" + ("的出入口" if d.get("end") is not None else "路線")
+                               + "（右鍵連線可「重設路線」）")
         self.link_hover(e.position())
         return True
 
@@ -1365,6 +1704,7 @@ class BoardFeatures:
         self.storage.remove_link(lid)
         self.links.pop(lid, None)
         self.link_routes.pop(lid, None)
+        self.link_layer.forget(lid)
         self.link_layer.update()
         self.message.emit("已移除連線")
 
@@ -1375,6 +1715,7 @@ class BoardFeatures:
             self.storage.remove_link(lid)
             self.links.pop(lid, None)
             self.link_routes.pop(lid, None)
+            self.link_layer.forget(lid)
         self.link_layer.update()
         self.message.emit(f"已移除 {len(gone)} 條連線")
 

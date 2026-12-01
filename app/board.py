@@ -50,6 +50,12 @@ SPAWN_OFFSET = 24.0
 UNDO_LIMIT = 50  # 至少保留最近 20 筆刪除紀錄
 FILTERS = ["all", "text", "img", "link", "file"]
 ARRANGE_GAP = 16.0
+LANE_GAP = 10.0           # 縫隙裡每多一條並排的連線，縫隙加寬這麼多（和連線車道間距一致）
+
+
+def lane_gap(n: int) -> float:
+    """n 條連線並排穿過的縫隙要多寬：一條時就是一般間距，之後每條多 LANE_GAP。"""
+    return ARRANGE_GAP if n < 2 else ARRANGE_GAP + (n - 1) * LANE_GAP
 GROUP_TOP_MIN = 0.0
 
 
@@ -933,13 +939,32 @@ class Board(BoardFeatures, QWidget):
         top = base.y() + GROUP_HEADER + GROUP_PAD / 2
         bottom = top
         x = x0
+        # 有好幾條連線並排穿過的縫隙加寬（依目前的位置與路線判斷是哪個縫隙）
+        lanes = self.link_layer.lane_clusters() if self.links else []
+        spans = []
         for col in columns:
+            rs = [w.logical_rect() for w in col if w.note.id not in dropped]
+            spans.append((min(r.left() for r in rs), max(r.right() for r in rs)) if rs else None)
+        for ci, col in enumerate(columns):
             y = top
-            for w in sorted(col, key=lambda w: (w.logical_rect().center().y(), w.note.x)):
+            order = sorted(col, key=lambda w: (w.logical_rect().center().y(), w.note.x))
+            for k, w in enumerate(order):
                 pos[w.note.id] = (x, y)
-                y += w.logical_h + ARRANGE_GAP
+                gap = ARRANGE_GAP
+                if lanes and k + 1 < len(order) and w.note.id not in dropped and order[k + 1].note.id not in dropped:
+                    r1, r2 = w.logical_rect(), order[k + 1].logical_rect()
+                    lo, hi = min(r1.left(), r2.left()), max(r1.right(), r2.right())
+                    n = max((c[4] for c in lanes if c[0] and r1.bottom() < c[1] < r2.top()
+                             and c[2] < hi and c[3] > lo), default=0)
+                    gap = lane_gap(n)
+                y += w.logical_h + gap
             bottom = max(bottom, y - ARRANGE_GAP)
-            x += max(w.note.width for w in col) + ARRANGE_GAP
+            gap = ARRANGE_GAP
+            if lanes and ci + 1 < len(columns) and spans[ci] and spans[ci + 1] and spans[ci][1] < spans[ci + 1][0]:
+                n = max((c[4] for c in lanes if not c[0] and spans[ci][1] < c[1] < spans[ci + 1][0]
+                         and c[2] < base.bottom() and c[3] > base.top()), default=0)
+                gap = lane_gap(n)
+            x += max(w.note.width for w in col) + gap
         rect = QRectF(base.x(), base.y(), max(GROUP_MIN_W, x - ARRANGE_GAP + GROUP_PAD - base.x()),
                       max(GROUP_MIN_H, bottom - base.y() + GROUP_PAD))
         return rect, pos
@@ -1051,6 +1076,115 @@ class Board(BoardFeatures, QWidget):
             if not any(q.intersects(p) for p in placed):
                 return QPointF(x, y)
         return QPointF(max(p.right() for p in placed) + gap, r.y())
+
+    def check_link_gaps(self) -> None:
+        """連線路線穩定後呼叫：好幾條連線並排穿過的縫隙太窄就加寬（群組裡重新排列、面板上推開），
+        連線移走後縫隙恢復原本寬度。"""
+        if self._drag or self._gdrag or self._link_drag or self._band is not None or self._anims_running():
+            self.link_layer._gapcheck.start()
+            return
+        runs = getattr(self, "_gap_runs", 0)
+        if runs >= 3:               # 防止來回調整：連續調整幾次後就停，等下一次使用者操作
+            self._gap_runs = 0
+            return
+        changed = []
+        for g in self.groups.values():
+            if self.parent_of(g) is not None or g.collapsed or self._group_hidden(g):
+                continue
+            ws = self.group_members(g)
+            if not ws and not self.children_of(g):
+                continue
+            rect, pos = self._plan_group_layout(g, ws)
+            notes, subs = self._split_plan(pos)
+            full = g.full_rect()
+            moved = any(abs(self.notes[i].note.x - x) > 0.5 or abs(self.notes[i].note.y - y) > 0.5
+                        for i, (x, y) in notes.items() if i in self.notes)
+            moved |= abs(rect.width() - full.width()) > 0.5 or abs(rect.height() - full.height()) > 0.5
+            moved |= any(cid in self.groups and (abs(self.groups[cid].group.x - r.x()) > 0.5
+                                                 or abs(self.groups[cid].group.y - r.y()) > 0.5)
+                         for cid, r in subs.items())
+            if moved:
+                changed.append(g)
+        if changed:
+            self._gap_runs = runs + 1
+            self.relayout_groups(changed)
+            return
+        if self._push_apart_for_lanes():
+            self._gap_runs = runs + 1
+            return
+        self._gap_runs = 0
+
+    def _anims_running(self) -> bool:
+        return self._anim.state() == QVariantAnimation.State.Running
+
+    def _push_apart_for_lanes(self) -> bool:
+        """面板上（不在群組裡的）便利貼或群組之間，好幾條連線並排穿過的縫隙太窄：把右邊（下面）的推開。"""
+        lanes = self.link_layer.lane_clusters() if self.links else []
+        if not lanes:
+            return False
+        units = []          # (key, 範圍, 能不能移動)
+        for gid, g in self.groups.items():
+            if self.parent_of(g) is None and not self._group_hidden(g):
+                units.append((("g", gid), g.logical_rect(), True))
+        owned = set()
+        for g in self.groups.values():
+            owned |= {w.note.id for w in self.group_members(g)}
+        for i, w in self.notes.items():
+            if i not in owned and not w.isHidden() and not self._is_collapsed_hidden(i):
+                units.append((("n", i), w.logical_rect(), not w.note.pinned))
+        for horiz, coord, lo, hi, n in sorted(lanes, key=lambda c: -c[4]):
+            need = lane_gap(n)
+            if horiz:
+                near = [u for u in units if u[1].left() < hi and u[1].right() > lo]
+                before = [u for u in near if u[1].bottom() <= coord]
+                after = [u for u in near if u[1].top() >= coord]
+                if not before or not after:
+                    continue
+                a = max(before, key=lambda u: u[1].bottom())
+                c = min(after, key=lambda u: u[1].top())
+                lack = need - (c[1].top() - a[1].bottom())
+            else:
+                near = [u for u in units if u[1].top() < hi and u[1].bottom() > lo]
+                before = [u for u in near if u[1].right() <= coord]
+                after = [u for u in near if u[1].left() >= coord]
+                if not before or not after:
+                    continue
+                a = max(before, key=lambda u: u[1].right())
+                c = min(after, key=lambda u: u[1].left())
+                lack = need - (c[1].left() - a[1].right())
+            if lack <= 0.5:
+                continue
+            if self.snap_grid:
+                lack = math.ceil(lack / DOT_SPACING - 1e-6) * DOT_SPACING
+            if c[2]:
+                key, d = c, lack
+            elif a[2]:
+                key, d = a, -lack
+            else:
+                continue
+            dx, dy = (0.0, d) if horiz else (d, 0.0)
+            note_pos, group_rects = {}, {}
+            kind, i = key[0]
+            if kind == "n":
+                w = self.notes[i]
+                note_pos[i] = (w.note.x + dx, w.note.y + dy)
+            else:
+                g = self.groups[i]
+                fam = [g] + self.children_of(g)
+                for f in fam:
+                    group_rects[f.group.id] = f.full_rect().translated(dx, dy)
+                    ids = {w.note.id for w in self.group_members(f)} | self._collapsed_hidden.get(f.group.id, set())
+                    for m in ids:
+                        if m in self.notes:
+                            o = self.notes[m]
+                            note_pos[m] = (o.note.x + dx, o.note.y + dy)
+            if any(x < 0 or y < 0 for x, y in note_pos.values()) \
+                    or any(r.x() < 0 or r.y() < 0 for r in group_rects.values()):
+                continue
+            other = a[0] if key is c else c[0]
+            self.settle(first=[other, key[0]], group_rects=group_rects, note_pos=note_pos)
+            return True
+        return False
 
     def snap_active(self) -> bool:
         """拖曳時是否吸附格點：開啟「吸附格點」且沒有按住 Alt。"""

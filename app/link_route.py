@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import heapq
+import math
 from bisect import bisect_left, bisect_right
 
 Rect = tuple[float, float, float, float]      # (左, 上, 右, 下)
@@ -72,10 +73,11 @@ def region(a: Rect, b: Rect) -> Rect:
             max(a[2], b[2]) + REACH, max(a[3], b[3]) + REACH)
 
 
-def route(a: Rect, b: Rect, obstacles: list[Rect], off_a=(0.0, 0.0), off_b=(0.0, 0.0)) \
-        -> list[tuple[float, float]] | None:
+def route(a: Rect, b: Rect, obstacles: list[Rect], off_a=(0.0, 0.0), off_b=(0.0, 0.0),
+          side_a: int | None = None, side_b: int | None = None) -> list[tuple[float, float]] | None:
     """從 a 到 b 的直角路線（含兩端邊上的點）；找不到時回傳 None。
-    obstacles 不要包含 a、b 本身；落在範圍外的會被忽略。"""
+    obstacles 不要包含 a、b 本身；落在範圍外的會被忽略。
+    side_a／side_b：只從指定的邊出去／進來（使用者選了出入口時）。"""
     reg = region(a, b)
     obs = [_inflate(o, MARGIN) for o in obstacles
            if o[2] > reg[0] and o[0] < reg[2] and o[3] > reg[1] and o[1] < reg[3]]
@@ -83,6 +85,10 @@ def route(a: Rect, b: Rect, obstacles: list[Rect], off_a=(0.0, 0.0), off_b=(0.0,
 
     starts = _ports(a, blockers, off_a)
     goals = _ports(b, blockers, off_b)
+    if side_a is not None:
+        starts = [t for t in starts if t[2] == side_a] or _forced_port(a, side_a, off_a)
+    if side_b is not None:
+        goals = [t for t in goals if t[2] == side_b] or _forced_port(b, side_b, off_b)
     if not starts or not goals:
         return None
     acx, acy = (a[0] + a[2]) / 2, (a[1] + a[3]) / 2
@@ -244,7 +250,16 @@ def route(a: Rect, b: Rect, obstacles: list[Rect], off_a=(0.0, 0.0), off_b=(0.0,
         cur = parent[cur]
     chain.reverse()
     pts = [start_p] + [(xs[c % nx], ys[c // nx]) for c in chain] + [gp]
+    if side_b is not None:
+        return _simplify(pts)           # 終點位置是使用者選的：不要滑動
     return _straighten(_simplify(pts), b)
+
+
+def _forced_port(r: Rect, side: int, off):
+    """指定的邊外面太擠（出入口被擋住）：還是從那一邊出去，只走最短的一小段。"""
+    p = side_point(r, side, off)
+    dx, dy = _DIRS[side]
+    return [(p, (p[0] + dx * MARGIN, p[1] + dy * MARGIN), side, MARGIN)]
 
 
 def _straighten(pts: list[tuple[float, float]], b: Rect) -> list[tuple[float, float]]:
@@ -276,7 +291,12 @@ def side_point(r: Rect, side: int, off: tuple[float, float] = (0.0, 0.0)) -> tup
 
 def model_points(a: Rect, b: Rect, model: dict, off_a=(0.0, 0.0), off_b=(0.0, 0.0)) -> list[tuple[float, float]]:
     """依使用者路線算出完整的點（不合併：第 i 段就是 points[i]→points[i+1]）。
-    第 0 段與最後一段是接到端點的固定段，第 1..len(c) 段對應 c。"""
+    第 0 段與最後一段是接到端點的固定段，第 1..len(c) 段對應 c。
+    路線裡有 pa／pb（使用者選的出入口位置）時，取代自動錯開的偏移。"""
+    if model.get("pa") is not None:
+        off_a = (model["pa"], model["pa"])
+    if model.get("pb") is not None:
+        off_b = (model["pb"], model["pb"])
     p0 = side_point(a, model["sa"], off_a)
     p1 = side_point(b, model["sb"], off_b)
     pts = [p0]
@@ -331,3 +351,23 @@ def stub_coord(p: tuple[float, float], side: int) -> float:
 
 def simplify(pts):
     return _simplify(pts)
+
+
+def nearest_port(r: Rect, p: tuple[float, float]) -> tuple[int, float]:
+    """r 的四邊上離 p 最近的位置：(邊, 相對邊中點的偏移)。靠近中點時吸到正中間。"""
+    x0, y0, x1, y1 = r
+    cx, cy = (x0 + x1) / 2, (y0 + y1) / 2
+    px, py = min(max(p[0], x0), x1), min(max(p[1], y0), y1)
+    cands = ((math.hypot(p[0] - x1, p[1] - py), 0), (math.hypot(p[0] - px, p[1] - y1), 1),
+             (math.hypot(p[0] - x0, p[1] - py), 2), (math.hypot(p[0] - px, p[1] - y0), 3))
+    side = min(cands)[1]
+    if side in (0, 2):
+        lim = max(0.0, (y1 - y0) / 2 - 10)
+        off = py - cy
+    else:
+        lim = max(0.0, (x1 - x0) / 2 - 10)
+        off = px - cx
+    off = max(-lim, min(lim, off))
+    if abs(off) < 8:
+        off = 0.0
+    return side, round(off, 1)

@@ -1541,6 +1541,8 @@ class NoteWidget(QWidget):
             self.setCursor(Qt.CursorShape.ArrowCursor)
         elif hit == "resize":
             self.setCursor(Qt.CursorShape.SizeHorCursor)
+        elif hit == "linkend":
+            self.setCursor(Qt.CursorShape.SizeAllCursor)
         elif (hit or "").startswith("handle:"):
             self.setCursor(Qt.CursorShape.SizeVerCursor)
         elif hit in ("url", "fold") or (hit or "").startswith(("check:", "mdlink:", "codecopy:")):
@@ -1574,6 +1576,10 @@ class NoteWidget(QWidget):
             e.ignore()          # 中鍵拖動版面交給佈告欄
             return
         if e.button() == Qt.MouseButton.LeftButton:
+            if self.board.link_press_at(e.globalPosition()):
+                self._press_target = "link"         # 按在連線端點上：拖曳改出入口
+                e.accept()
+                return
             hit = self._hit(e.position())
             if hit == "resize":
                 self._press_target = "resize"
@@ -1609,6 +1615,8 @@ class NoteWidget(QWidget):
             self.board.resize_note_live(self, w0 + (e.globalPosition().x() - gx0) / self.zoom)
         elif self._press_target == "drag":
             self.board.note_drag_move(self, e)
+        elif self._press_target == "link":
+            self.board.link_move_at(e.globalPosition())
         elif (self._press_target or "").startswith("handle:"):
             self._update_row_drag(self._logical(e.position()))
         elif self._press_target == "filebox":
@@ -1627,13 +1635,17 @@ class NoteWidget(QWidget):
             if line != self._hover_row:
                 self._hover_row = line
                 self.update()
-            self._set_hover(self._hit(e.position()))
+            self._set_hover("linkend" if self.board.link_end_at(e.globalPosition()) else self._hit(e.position()))
         e.accept()
 
     def mouseReleaseEvent(self, e):  # noqa: N802
         if e.button() != Qt.MouseButton.LeftButton:
             return
         target, self._press_target = self._press_target, None
+        if target == "link":
+            self.board.link_release_at(e.globalPosition())
+            e.accept()
+            return
         if target == "resize":
             self.board.end_note_resize(self)
             self._set_hover(self._hit(e.position()))

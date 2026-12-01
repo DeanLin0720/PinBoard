@@ -575,18 +575,29 @@ class Storage:
         return cur.lastrowid
 
     def link_routes(self) -> dict[int, dict]:
-        """使用者調整過路線的連線：{連線 id: {"sa": 起點邊, "sb": 終點邊, "c": [中間各段的位置]}}。"""
+        """使用者調整過路線的連線：{連線 id: {"sa": 起點邊, "sb": 終點邊, "c": [中間各段的位置],
+        "pa"／"pb": 使用者指定的起點／終點在邊上的位置（相對邊的中點，沒指定就沒有這個鍵）}}。"""
         out = {}
         for lid, text in self.conn.execute("SELECT id, route FROM links WHERE route != ''"):
             try:
                 r = json.loads(text)
-                out[lid] = {"sa": int(r["sa"]), "sb": int(r["sb"]), "c": [float(v) for v in r["c"]]}
+                m = {"sa": int(r["sa"]), "sb": int(r["sb"]), "c": [float(v) for v in r["c"]]}
+                for k in ("pa", "pb"):
+                    if r.get(k) is not None:
+                        m[k] = float(r[k])
+                out[lid] = m
             except (ValueError, KeyError, TypeError):
                 continue
         return out
 
     def set_link_route(self, link_id: int, route: dict | None) -> None:
-        text = json.dumps({"sa": route["sa"], "sb": route["sb"], "c": [round(v, 1) for v in route["c"]]})             if route else ""
+        text = ""
+        if route:
+            data = {"sa": route["sa"], "sb": route["sb"], "c": [round(v, 1) for v in route["c"]]}
+            for k in ("pa", "pb"):
+                if route.get(k) is not None:
+                    data[k] = round(route[k], 1)
+            text = json.dumps(data)
         self.conn.execute("UPDATE links SET route = ? WHERE id = ?", (text, link_id))
         self.conn.commit()
 
