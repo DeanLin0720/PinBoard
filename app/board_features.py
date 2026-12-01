@@ -178,7 +178,8 @@ class LinkLayer(QWidget):
     BUSY = 0.12       # 上次移動後這段時間內算「連續移動中」（秒）
     SETTLE = 150      # 停下來多久後把所有路線重新找好（毫秒）
     SPREAD = 12.0     # 同一端多條連線的出入口間距
-    LANE = 10.0       # 好幾條連線走同一條通道時，並排的間距（各走一條「車道」，不疊在一起）
+    LANE = 14.0       # 好幾條連線走同一條通道時，並排的間距（各走一條「車道」，不疊在一起）
+    CHANNEL_MAX = 140.0   # 兩旁便利貼距離在這以內才算「縫隙」：線排在縫隙正中間
 
     def __init__(self, board):
         super().__init__(board)
@@ -340,8 +341,14 @@ class LinkLayer(QWidget):
         self._lane_pending.clear()
         self._renudge.clear()
 
+    def kick_gaps(self) -> None:
+        """使用者動作（新增／刪除連線、拖完東西）後：重新算一次縫隙（清掉防止來回調整的計數）。"""
+        self.board._gap_runs = 0
+        self._gapcheck.start()
+
     def forget(self, lid: int) -> None:
         """連線刪除：清掉快取與車道。"""
+        self.kick_gaps()
         self._register(lid, None)
         self._routes.pop(lid, None)
         self._raw.pop(lid, None)
@@ -402,7 +409,6 @@ class LinkLayer(QWidget):
     # ------------------------------------------------------------ 車道
     # 好幾條連線走同一個縫隙時（路線差不到幾像素、看起來疊在一起），並排錯開：每條一個車道，
     # 車道以縫隙正中間為中心排開。記錄每條自動路線中間各段的位置，有變動時重新分配車道。
-    LANE_NEAR = 8.0   # 平行、範圍重疊、距離小於這個的路段算同一束
 
     @staticmethod
     def _lane_keys(pts) -> list:
@@ -435,15 +441,31 @@ class LinkLayer(QWidget):
             QTimer.singleShot(0, self._flush)
 
     def _assign_lanes(self) -> None:
-        """重新分配車道：平行又靠很近的路段分成一束，一束裡依位置排好，以縫隙中間為中心每條隔 LANE。"""
+        """重新分配車道。平行、範圍重疊、中間沒有隔著便利貼的路段算走同一個縫隙，分成一束；
+        縫隙兩旁的便利貼夠近（CHANNEL_MAX 內）時，整束以縫隙正中間為中心，依原本的位置排好、每條隔 LANE。"""
         self._lanes_dirty = False
-        items = [(h, c, lo, hi, lid, i) for lid, segs in self._lane_segs.items()
-                 for i, sg in enumerate(segs) if sg is not None for h, c, lo, hi in (sg,)]
+        items = [(sg[0], sg[1], sg[2], sg[3], lid, i) for lid, segs in self._lane_segs.items()
+                 for i, sg in enumerate(segs) if sg is not None]
+        saved, self._obstacles = self._obstacles, None
+        obs = [r for _k, r in self._obstacle_list()]
+        self._obstacles = saved
         pos: dict = {}
         clusters = []
+        reach = self.CHANNEL_MAX
         for horiz in (True, False):
             group = sorted((t for t in items if t[0] == horiz), key=lambda t: t[1])
             n = len(group)
+            if not n:
+                continue
+            # 每段附近（沿著段的範圍、垂直方向 reach 內）的便利貼：(垂直方向的起, 迄, 沿段方向的起, 迄)
+            near = []
+            for _h, c, lo, hi, _lid, _i in group:
+                if horiz:
+                    near.append([(r[1], r[3], r[0], r[2]) for r in obs
+                                 if r[0] < hi and r[2] > lo and r[3] > c - reach and r[1] < c + reach])
+                else:
+                    near.append([(r[0], r[2], r[1], r[3]) for r in obs
+                                 if r[1] < hi and r[3] > lo and r[2] > c - reach and r[0] < c + reach])
             parent = list(range(n))
 
             def find(k):
@@ -452,25 +474,42 @@ class LinkLayer(QWidget):
                     k = parent[k]
                 return k
             for a in range(n):
+                ta = group[a]
                 for c in range(a + 1, n):
-                    if group[c][1] - group[a][1] >= self.LANE_NEAR:
+                    tc = group[c]
+                    if tc[1] - ta[1] >= reach:
                         break
-                    if group[a][2] < group[c][3] - 0.5 and group[c][2] < group[a][3] - 0.5:
-                        parent[find(c)] = find(a)
+                    lo, hi = max(ta[2], tc[2]), min(ta[3], tc[3])
+                    if hi - lo <= 0.5:
+                        continue
+                    # 兩段之間隔著便利貼：不是同一個縫隙
+                    if any(o[0] < tc[1] and o[1] > ta[1] and o[2] < hi and o[3] > lo for o in near[a]):
+                        continue
+                    parent[find(c)] = find(a)
             comps: dict = {}
             for k in range(n):
-                comps.setdefault(find(k), []).append(group[k])
-            for comp in comps.values():
-                if len(comp) < 2:
-                    continue
+                comps.setdefault(find(k), []).append(k)
+            for ks in comps.values():
+                comp = [group[k] for k in ks]
                 lo, hi = min(t[2] for t in comp), max(t[3] for t in comp)
-                center = self._channel_center(horiz, comp, lo, hi)
-                order = sorted(comp, key=lambda t: (t[1], t[4], t[5]))
-                m = len(order)
-                for k, t in enumerate(order):
+                c_lo, c_hi = comp[0][1], comp[-1][1]
+                before = after = None
+                for k in ks:
+                    for o in near[k]:
+                        if o[1] <= c_lo + 0.5:
+                            before = o[1] if before is None else max(before, o[1])
+                        elif o[0] >= c_hi - 0.5:
+                            after = o[0] if after is None else min(after, o[0])
+                in_gap = before is not None and after is not None and after - before <= reach
+                if not in_gap and len(comp) < 2:
+                    continue                    # 開闊的地方只有一條：不用動
+                center = (before + after) / 2 if in_gap else sum(t[1] for t in comp) / len(comp)
+                m = len(comp)
+                for k, t in enumerate(sorted(comp, key=lambda t: (t[1], t[4], t[5]))):
                     pos[(t[4], t[5])] = center + (k - (m - 1) / 2) * self.LANE
-                clusters.append((horiz, center, lo, hi, m))
-        old = getattr(self, "_lane_pos", {})
+                if in_gap:
+                    clusters.append((horiz, center, lo, hi, m))
+        old = self._lane_pos
         self._lane_pos = pos
         self._lane_list = clusters
         for key in set(old) | set(pos):
@@ -479,32 +518,6 @@ class LinkLayer(QWidget):
         if self._renudge and not self._flush_queued:
             self._flush_queued = True
             QTimer.singleShot(0, self._flush)
-
-    def _channel_center(self, horiz: bool, comp, lo: float, hi: float) -> float:
-        """這一束路段所在縫隙的正中間（兩旁最近的便利貼之間）；找不到兩旁時用路段的平均位置。"""
-        mean = sum(t[1] for t in comp) / len(comp)
-        a_lo, a_hi = min(t[1] for t in comp), max(t[1] for t in comp)
-        before = after = None
-        saved, self._obstacles = self._obstacles, None
-        for _key, r in self._obstacle_list():
-            if horiz:
-                if r[0] >= hi or r[2] <= lo:
-                    continue
-                if r[3] <= a_lo + 0.5:
-                    before = r[3] if before is None else max(before, r[3])
-                elif r[1] >= a_hi - 0.5:
-                    after = r[1] if after is None else min(after, r[1])
-            else:
-                if r[1] >= hi or r[3] <= lo:
-                    continue
-                if r[2] <= a_lo + 0.5:
-                    before = r[2] if before is None else max(before, r[2])
-                elif r[0] >= a_hi - 0.5:
-                    after = r[0] if after is None else min(after, r[0])
-        self._obstacles = saved
-        if before is not None and after is not None and after - before < 400:
-            return (before + after) / 2
-        return mean
 
     def _nudge(self, lid: int, pts):
         """依分配好的車道移動路線中間各段。"""
@@ -533,7 +546,7 @@ class LinkLayer(QWidget):
         return pts if out is None else out
 
     def lane_clusters(self) -> list:
-        """好幾條連線並排的通道：[(是否水平, 中心座標, 起, 迄, 條數)]（只列 2 條以上的）。"""
+        """有連線穿過的縫隙：[(是否水平, 中心座標, 起, 迄, 條數)]。"""
         if getattr(self, "_lanes_dirty", False):
             self._assign_lanes()
         return list(getattr(self, "_lane_list", []))
@@ -777,6 +790,11 @@ class LinkLayer(QWidget):
         stop = time.perf_counter() + self.IDLE_BUDGET
         self._obstacles = self._offs = None
         self._deadline = None
+        if (self._stale or self._lane_pending) and self._lane_segs:
+            self._lanes_dirty = True        # 便利貼移動過：縫隙兩旁的位置變了，車道重新排（路線本身可能沒變）
+            if not self._flush_queued:
+                self._flush_queued = True
+                QTimer.singleShot(0, self._flush)
         for lid in list(self._stale):
             if time.perf_counter() > stop:
                 QTimer.singleShot(0, self._settle_now)
@@ -1483,6 +1501,7 @@ class BoardFeatures:
             return
         self.links[lid] = (a, b)
         self.link_layer.update()
+        self.link_layer.kick_gaps()
         self.message.emit("已建立連線（右鍵 →「連線」可移除）")
 
     # ------------------------------------------------------------ 拖曳調整連線路線
