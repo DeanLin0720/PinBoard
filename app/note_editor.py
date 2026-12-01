@@ -1,0 +1,609 @@
+"""便利貼編輯對話框（深色樣式）。Ctrl+Enter 儲存、Esc 取消。"""
+from __future__ import annotations
+
+from dataclasses import dataclass
+from pathlib import Path
+
+from datetime import datetime, timedelta
+
+from PySide6.QtCore import QDateTime, QEvent, QPointF, QRectF, QSize, Qt
+from PySide6.QtGui import (QColor, QImageReader, QKeySequence, QPainter, QPen, QPixmap, QShortcut,
+                           QTextCursor)
+from PySide6.QtWidgets import (QAbstractButton, QButtonGroup, QCheckBox, QColorDialog, QComboBox, QCompleter,
+                               QDateTimeEdit,
+                               QDialog, QFileDialog, QHBoxLayout, QLabel, QLineEdit, QPlainTextEdit,
+                               QPushButton, QVBoxLayout, QWidget)
+
+from . import theme
+from .clipboard import IMAGE_FILTER, is_image_file, is_url
+
+
+# 文字便利貼模板：(名稱, 標題, 內文)
+TEXT_TEMPLATES = [
+    ("待辦清單", "待辦清單", "- [ ] \n- [ ] \n- [ ] "),
+    ("會議紀錄", "會議紀錄","日期：\n與會者：\n\n議題：\n\n決議：\n\n後續待辦：\n- [ ] "),
+    ("今日計畫", "今日計畫", "最重要：\n- [ ] \n\n其他：\n- [ ] \n- [ ] \n\n備註："),
+    ("購物清單", "購物清單", "- [ ] \n- [ ] \n- [ ] \n- [ ] "),
+    ("點子", "點子", "想法：\n\n為什麼：\n\n下一步：\n- [ ] "),
+]
+CHECK_PREFIX = "- [ ] "
+
+
+@dataclass
+class EditorResult:
+    title: str
+    body: str
+    color: str
+    new_image: str | None = None
+    tags: str = ""
+    due_at: str | None = None
+    repeat: str = ""
+
+
+def default_due() -> datetime:
+    """預設提醒時間：一小時後，取整到下一個半點。"""
+    t = datetime.now() + timedelta(hours=1)
+    t = t.replace(second=0, microsecond=0)
+    return t + timedelta(minutes=(30 - t.minute % 30) % 30)
+
+
+def pick_custom_color(parent, initial: str | None = None) -> str | None:
+    """開啟顏色選擇器，回傳 #RRGGBB（取消則 None）。"""
+    start = QColor(initial) if theme.is_custom_color(initial) else QColor("#4FB6C9")
+    c = QColorDialog.getColor(start, parent, "自訂顏色")
+    return c.name().upper() if c.isValid() else None
+
+
+def add_custom_color_picker(dlg, layout, group, current: str) -> None:
+    """在色票後面加上「自訂顏色」：目前是自訂色時多一個色點，另有＋按鈕開啟選色器。"""
+    holder = {"dot": None}
+
+    def ensure_dot(hexcode: str):
+        dot = holder["dot"]
+        if dot is None:
+            dot = ColorDot(hexcode, dlg)
+            group.addButton(dot)
+            layout.insertWidget(layout.indexOf(plus), dot)
+            holder["dot"] = dot
+        dot.color_name = hexcode
+        dot.setToolTip(theme.color_label(hexcode))
+        dot.setChecked(True)
+        dot.update()
+
+    plus = QPushButton("＋", dlg)
+    plus.setObjectName("chipButton")
+    plus.setToolTip("自訂顏色…")
+    plus.setFixedSize(28, 28)
+    plus.setCursor(Qt.CursorShape.PointingHandCursor)
+    layout.addWidget(plus)
+
+    def choose():
+        hexcode = pick_custom_color(dlg, holder["dot"].color_name if holder["dot"] else current)
+        if hexcode:
+            ensure_dot(hexcode)
+
+    plus.clicked.connect(choose)
+    if theme.is_custom_color(current):
+        ensure_dot(current)
+
+
+class ColorDot(QAbstractButton):
+    def __init__(self, color_name: str, parent=None):
+        super().__init__(parent)
+        self.color_name = color_name
+        self.setCheckable(True)
+        self.setFixedSize(28, 28)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setToolTip(theme.color_label(color_name))
+        self.setFocusPolicy(Qt.FocusPolicy.TabFocus)
+        self._hover = False
+
+    def enterEvent(self, e):  # noqa: N802
+        self._hover = True
+        self.update()
+
+    def leaveEvent(self, e):  # noqa: N802
+        self._hover = False
+        self.update()
+
+    def sizeHint(self):  # noqa: N802
+        return QSize(28, 28)
+
+    def paintEvent(self, e):  # noqa: N802
+        c = theme.note_colors(self.color_name)
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        center = QPointF(self.width() / 2, self.height() / 2)
+        if self.isChecked():
+            p.setPen(QPen(QColor(theme.hx("#F1F2F5")), 2))
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.drawEllipse(center, 12, 12)
+        elif self._hover or self.hasFocus():
+            p.setPen(QPen(QColor(theme.hx("#5C616B")), 2))
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.drawEllipse(center, 12, 12)
+        p.setPen(QPen(c["bd"], 1))
+        p.setBrush(c["ac"])
+        p.drawEllipse(center, 8, 8)
+
+
+class NoteEditor(QDialog):
+    def __init__(self, parent: QWidget | None, storage, note_type: str, note=None,
+                 known_tags: list[str] | None = None):
+        super().__init__(parent)
+        self.storage = storage
+        self.note_type = note_type
+        self.note = note
+        self._new_image: str | None = None
+        self._result: EditorResult | None = None
+        label = theme.TYPE_LABELS.get(note_type, "")
+        heading = f"編輯{label}便利貼" if note else f"新增{label}便利貼"
+        self.setWindowTitle(heading)
+        self.setModal(True)
+        self.setMinimumWidth(460)
+        self.setWindowFlag(Qt.WindowType.WindowContextHelpButtonHint, False)
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(22, 20, 22, 18)
+        root.setSpacing(8)
+
+        # 標題列
+        head = QHBoxLayout()
+        head.setSpacing(10)
+        self.accent_dot = QLabel()
+        self.accent_dot.setFixedSize(10, 10)
+        head.addWidget(self.accent_dot)
+        title_lbl = QLabel(heading)
+        title_lbl.setObjectName("dialogTitle")
+        head.addWidget(title_lbl)
+        head.addStretch(1)
+        root.addLayout(head)
+        root.addSpacing(8)
+
+        # 標題
+        root.addWidget(self._field_label("標題"))
+        self.title_edit = QLineEdit(note.title if note else "")
+        root.addWidget(self.title_edit)
+
+        self.body_edit: QPlainTextEdit | None = None
+        self.url_edit: QLineEdit | None = None
+        if note_type == "text":
+            root.addSpacing(4)
+            root.addWidget(self._field_label("內文"))
+            self.body_edit = QPlainTextEdit(note.body if note else "")
+            self.body_edit.setMinimumHeight(170)
+            self.body_edit.setTabChangesFocus(True)
+            self.body_edit.installEventFilter(self)
+            root.addWidget(self.body_edit)
+            self.title_edit.setPlaceholderText("便利貼標題")
+            self.body_edit.setPlaceholderText(
+                "輸入內容…\n「- [ ] 」勾選項目　「- 」項目符號　「# 」標題　「> 」引用\n"
+                "**粗體**　*斜體*　~~刪除線~~　`程式碼`　[文字](網址)")
+            tools = QHBoxLayout()
+            tools.setSpacing(6)
+            check_btn = QPushButton("☑ 勾選項目")
+            check_btn.setObjectName("chipButton")
+            check_btn.setToolTip("把目前這行（或選取的多行）變成勾選項目，再按一次取消（Ctrl+L）")
+            check_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+            check_btn.clicked.connect(self._toggle_check_lines)
+            tools.addWidget(check_btn)
+            if not note:
+                sep = QLabel("範本")
+                sep.setObjectName("fieldLabel")
+                tools.addSpacing(8)
+                tools.addWidget(sep)
+                for name, title, body in TEXT_TEMPLATES:
+                    b = QPushButton(name)
+                    b.setObjectName("chipButton")
+                    b.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+                    b.clicked.connect(lambda _=False, t=title, bd=body: self._apply_template(t, bd))
+                    tools.addWidget(b)
+            tools.addStretch(1)
+            root.addLayout(tools)
+            sc = QShortcut(QKeySequence("Ctrl+L"), self)
+            sc.activated.connect(self._toggle_check_lines)
+            self._template_body = ""
+        elif note_type == "link":
+            self.title_edit.setPlaceholderText("留空則使用網域名稱")
+            root.addSpacing(4)
+            root.addWidget(self._field_label("網址"))
+            self.url_edit = QLineEdit(note.body if note else "")
+            self.url_edit.setPlaceholderText("https://")
+            self.url_edit.textChanged.connect(lambda: self._set_error(""))
+            root.addWidget(self.url_edit)
+        elif note_type == "file":
+            self.title_edit.setPlaceholderText("留空則使用檔名")
+            root.addSpacing(4)
+            root.addWidget(self._field_label("檔案位置（只記錄位置，不複製檔案）"))
+            row = QHBoxLayout()
+            row.setSpacing(8)
+            self.url_edit = QLineEdit(note.body if note else "")
+            self.url_edit.setPlaceholderText("C:\\資料夾\\檔案.pdf")
+            self.url_edit.textChanged.connect(lambda: self._set_error(""))
+            row.addWidget(self.url_edit, 1)
+            pick = QPushButton("選擇…")
+            pick.clicked.connect(self._choose_file)
+            row.addWidget(pick)
+            root.addLayout(row)
+        elif note_type == "img":
+            root.addSpacing(4)
+            root.addWidget(self._field_label("圖片"))
+            row = QHBoxLayout()
+            row.setSpacing(12)
+            self.preview = QLabel()
+            self.preview.setObjectName("imagePreview")
+            self.preview.setFixedSize(96, 64)
+            self.preview.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            row.addWidget(self.preview)
+            self.image_name = QLabel()
+            self.image_name.setObjectName("imageName")
+            self.image_name.setWordWrap(True)
+            row.addWidget(self.image_name, 1)
+            change_btn = QPushButton("更換圖片…")
+            change_btn.clicked.connect(self._choose_image)
+            row.addWidget(change_btn)
+            root.addLayout(row)
+            path = storage.image_file(note.image_path) if note else None
+            self._show_image(path, note.body if note else "")
+
+        # 標籤
+        root.addSpacing(6)
+        root.addWidget(self._field_label("標籤"))
+        self.tags_edit = QLineEdit(", ".join(note.tag_list()) if note else "")
+        self.tags_edit.setPlaceholderText("以逗號分隔，例如：工作, 急件")
+        if known_tags:
+            comp = QCompleter(known_tags, self)
+            comp.setCaseSensitivity(Qt.CaseSensitivity.CaseInsensitive)
+            comp.setFilterMode(Qt.MatchFlag.MatchContains)
+            self.tags_edit.setCompleter(comp)
+        root.addWidget(self.tags_edit)
+
+        # 提醒
+        root.addSpacing(6)
+        due_row = QHBoxLayout()
+        due_row.setSpacing(10)
+        self.due_check = QCheckBox("提醒")
+        self.due_check.setObjectName("dueCheck")
+        self.due_edit = QDateTimeEdit()
+        self.due_edit.setCalendarPopup(True)
+        self.due_edit.setDisplayFormat("yyyy/MM/dd  HH:mm")
+        due = None
+        if note is not None and getattr(note, "due_at", None):
+            try:
+                due = datetime.fromisoformat(note.due_at)
+            except ValueError:
+                due = None
+        self.due_check.setChecked(due is not None)
+        self.due_edit.setDateTime(QDateTime(due or default_due()))
+        self.due_edit.setEnabled(due is not None)
+        self.due_check.toggled.connect(self.due_edit.setEnabled)
+        from .board_features import REPEAT_LABELS
+        self.repeat_combo = QComboBox()
+        for key, label in REPEAT_LABELS.items():
+            self.repeat_combo.addItem(label, key)
+        cur_rep = getattr(note, "repeat", "") if note is not None else ""
+        self.repeat_combo.setCurrentIndex(max(0, self.repeat_combo.findData(cur_rep or "")))
+        self.repeat_combo.setEnabled(due is not None)
+        self.repeat_combo.setToolTip("時間到提醒後，自動排定下一次提醒")
+        self.due_check.toggled.connect(self.repeat_combo.setEnabled)
+        due_row.addWidget(self.due_check)
+        due_row.addWidget(self.due_edit, 1)
+        due_row.addWidget(self.repeat_combo)
+        due_row.addStretch(1)
+        root.addLayout(due_row)
+
+        # 顏色
+        root.addSpacing(6)
+        root.addWidget(self._field_label("顏色"))
+        colors = QHBoxLayout()
+        colors.setSpacing(4)
+        self.color_group = QButtonGroup(self)
+        self.color_group.setExclusive(True)
+        current = note.color if note else theme.DEFAULT_COLOR.get(note_type, "yellow")
+        for name in theme.COLOR_ORDER:
+            dot = ColorDot(name, self)
+            dot.setChecked(name == current)
+            self.color_group.addButton(dot)
+            colors.addWidget(dot)
+        add_custom_color_picker(self, colors, self.color_group, current)
+        colors.addStretch(1)
+        root.addLayout(colors)
+        self.color_group.buttonToggled.connect(lambda *_: self._update_accent())
+
+        self.error_label = QLabel()
+        self.error_label.setObjectName("errorLabel")
+        self.error_label.hide()
+        root.addWidget(self.error_label)
+
+        # 按鈕列
+        root.addSpacing(10)
+        buttons = QHBoxLayout()
+        hint = QLabel("Ctrl+Enter 儲存　·　Esc 取消")
+        hint.setObjectName("dialogHint")
+        buttons.addWidget(hint)
+        buttons.addStretch(1)
+        cancel = QPushButton("取消")
+        cancel.clicked.connect(self.reject)
+        save = QPushButton("儲存")
+        save.setObjectName("primary")
+        save.setDefault(note_type != "text")
+        save.clicked.connect(self._save)
+        buttons.addWidget(cancel)
+        buttons.addWidget(save)
+        root.addLayout(buttons)
+
+        for seq in ("Ctrl+Return", "Ctrl+Enter"):
+            sc = QShortcut(QKeySequence(seq), self)
+            sc.setContext(Qt.ShortcutContext.WindowShortcut)
+            sc.activated.connect(self._save)
+
+        self._update_accent()
+        focus = self.url_edit if (note_type in ("link", "file") and not note) else self.title_edit
+        if note_type == "text" and note and note.title:
+            focus = self.body_edit
+        focus.setFocus()
+
+    # ---------------------------------------------------------------- 輔助
+    @staticmethod
+    def _field_label(text: str) -> QLabel:
+        lbl = QLabel(text)
+        lbl.setObjectName("fieldLabel")
+        return lbl
+
+    def selected_color(self) -> str:
+        btn = self.color_group.checkedButton()
+        return btn.color_name if isinstance(btn, ColorDot) else "yellow"
+
+    def _update_accent(self) -> None:
+        ac = theme.note_colors(self.selected_color())["ac"].name()
+        self.accent_dot.setStyleSheet(f"background:{ac}; border-radius:5px;")
+
+    def _set_error(self, text: str) -> None:
+        self.error_label.setText(text)
+        self.error_label.setVisible(bool(text))
+        if self.url_edit is not None:
+            self.url_edit.setProperty("error", bool(text))
+            self.url_edit.style().unpolish(self.url_edit)
+            self.url_edit.style().polish(self.url_edit)
+
+    def _show_image(self, path: Path | None, display_name: str) -> None:
+        pm = QPixmap()
+        if path and Path(path).is_file():
+            reader = QImageReader(str(path))
+            reader.setAutoTransform(True)
+            size = reader.size()
+            dpr = self.devicePixelRatioF()
+            box = QSize(round(94 * dpr), round(62 * dpr))
+            if size.isValid():
+                reader.setScaledSize(size.scaled(box, Qt.AspectRatioMode.KeepAspectRatio))
+            img = reader.read()
+            if not img.isNull():
+                pm = QPixmap.fromImage(img)
+                pm.setDevicePixelRatio(dpr)
+        if pm.isNull():
+            self.preview.setText("無圖片")
+        else:
+            self.preview.setPixmap(pm)
+        self.image_name.setText(display_name or (Path(path).name if path else ""))
+
+    def _choose_file(self) -> None:
+        start = self.url_edit.text().strip()
+        start_dir = str(Path(start).parent) if start else str(Path.home())
+        file, _ = QFileDialog.getOpenFileName(self, "選擇檔案", start_dir, "所有檔案 (*)",
+                                              options=QFileDialog.Option.DontUseNativeDialog)
+        if file:
+            self.url_edit.setText(str(Path(file)))
+
+    def _choose_image(self) -> None:
+        file, _ = QFileDialog.getOpenFileName(
+            self, "選擇圖片", str(Path.home()), IMAGE_FILTER,
+            options=QFileDialog.Option.DontUseNativeDialog,
+        )
+        if file and is_image_file(file):
+            self._new_image = file
+            self._show_image(Path(file), Path(file).name)
+            if not self.title_edit.text().strip():
+                self.title_edit.setText(Path(file).stem)
+
+    def _apply_template(self, title: str, body: str) -> None:
+        cur = self.body_edit.toPlainText()
+        if cur.strip() and cur != self._template_body:
+            # 已經有自己輸入的內容：模板加在後面
+            body = cur.rstrip("\n") + "\n\n" + body
+        if not self.title_edit.text().strip() or self.title_edit.text() in [t[1] for t in TEXT_TEMPLATES]:
+            self.title_edit.setText(title)
+        self.body_edit.setPlainText(body)
+        self._template_body = body
+        # 游標放到第一個空的勾選項目或第一個「：」後面
+        doc = self.body_edit.document()
+        target = len(body)
+        for i, line in enumerate(body.split("\n")):
+            if line == CHECK_PREFIX or line.endswith("："):
+                target = doc.findBlockByNumber(i).position() + len(line)
+                break
+        cursor = self.body_edit.textCursor()
+        cursor.setPosition(target)
+        self.body_edit.setTextCursor(cursor)
+        self.body_edit.setFocus()
+
+    def _toggle_check_lines(self) -> None:
+        from .note_widget import CHECK_RE
+        if self.body_edit is None:
+            return
+        cursor = self.body_edit.textCursor()
+        doc = self.body_edit.document()
+        first = doc.findBlock(cursor.selectionStart()).blockNumber()
+        last = doc.findBlock(cursor.selectionEnd()).blockNumber()
+        blocks = [doc.findBlockByNumber(i) for i in range(first, last + 1)]
+        all_checks = all(CHECK_RE.match(b.text()) for b in blocks)
+        cursor.beginEditBlock()
+        for b in blocks:
+            text = b.text()
+            m = CHECK_RE.match(text)
+            if all_checks:
+                new = m.group(1) + m.group(3)
+            elif m:
+                continue
+            else:
+                stripped = text.lstrip()
+                for bullet in ("• ", "- ", "* ", "・"):
+                    if stripped.startswith(bullet):
+                        stripped = stripped[len(bullet):]
+                        break
+                new = text[:len(text) - len(text.lstrip())] + CHECK_PREFIX + stripped
+            c = self.body_edit.textCursor()
+            c.setPosition(b.position())
+            c.setPosition(b.position() + len(text), QTextCursor.MoveMode.KeepAnchor)
+            c.insertText(new)
+        cursor.endEditBlock()
+        if first == last:
+            c = self.body_edit.textCursor()
+            blk = doc.findBlockByNumber(first)
+            c.setPosition(blk.position() + len(blk.text()))
+            self.body_edit.setTextCursor(c)
+        self.body_edit.setFocus()
+
+    def eventFilter(self, obj, event):  # noqa: N802
+        if obj is self.body_edit and event.type() == QEvent.Type.KeyPress:
+            if event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
+                if event.modifiers() & Qt.KeyboardModifier.ControlModifier:
+                    self._save()
+                    return True
+                if not event.modifiers() & Qt.KeyboardModifier.ShiftModifier:
+                    if self._continue_checklist():
+                        return True
+        return super().eventFilter(obj, event)
+
+    def _continue_checklist(self) -> bool:
+        """在勾選項目行按 Enter：自動接著新增一個勾選項目；空的項目按 Enter 則結束清單。"""
+        from .note_widget import CHECK_RE
+        cursor = self.body_edit.textCursor()
+        if cursor.hasSelection():
+            return False
+        block = cursor.block()
+        m = CHECK_RE.match(block.text())
+        if not m:
+            return False
+        if not m.group(3).strip():
+            c = self.body_edit.textCursor()
+            c.setPosition(block.position())
+            c.setPosition(block.position() + len(block.text()), QTextCursor.MoveMode.KeepAnchor)
+            c.insertText(m.group(1))
+            return True
+        cursor.insertText("\n" + m.group(1) + CHECK_PREFIX)
+        self.body_edit.setTextCursor(cursor)
+        return True
+
+    # ---------------------------------------------------------------- 儲存
+    def _save(self) -> None:
+        title = self.title_edit.text().strip()
+        body = ""
+        if self.body_edit is not None:
+            body = self.body_edit.toPlainText().rstrip()
+        elif self.url_edit is not None and self.note_type == "file":
+            body = self.url_edit.text().strip().strip('"')
+            if not body:
+                self._set_error("請輸入或選擇檔案")
+                self.url_edit.setFocus()
+                return
+            body = str(Path(body))
+            if not Path(body).exists():
+                self._set_error("找不到這個檔案或資料夾")
+                self.url_edit.setFocus()
+                return
+        elif self.url_edit is not None:
+            body = self.url_edit.text().strip()
+            if not body:
+                self._set_error("請輸入網址")
+                self.url_edit.setFocus()
+                return
+            if " " in body or "." not in body:
+                self._set_error("網址格式不正確")
+                self.url_edit.setFocus()
+                return
+            if not is_url(body) and "://" not in body:
+                body = "https://" + body
+        from .storage import parse_tags
+        due_at = None
+        if self.due_check.isChecked():
+            due_at = self.due_edit.dateTime().toPython().replace(second=0, microsecond=0).isoformat(
+                timespec="seconds")
+        self._result = EditorResult(title, body, self.selected_color(), self._new_image,
+                                    parse_tags(self.tags_edit.text()), due_at,
+                                    (self.repeat_combo.currentData() or "") if due_at else "")
+        self.accept()
+
+    def result_values(self) -> EditorResult:
+        assert self._result is not None
+        return self._result
+
+
+class GroupEditor(QDialog):
+    """群組名稱與顏色。"""
+
+    def __init__(self, parent: QWidget | None, name: str = "", color: str = "yellow", new: bool = True):
+        super().__init__(parent)
+        heading = "新增群組" if new else "編輯群組"
+        self.setWindowTitle(heading)
+        self.setModal(True)
+        self.setMinimumWidth(400)
+        self._result: tuple[str, str] | None = None
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(22, 20, 22, 18)
+        root.setSpacing(8)
+        title_lbl = QLabel(heading)
+        title_lbl.setObjectName("dialogTitle")
+        root.addWidget(title_lbl)
+        root.addSpacing(8)
+
+        lbl = QLabel("名稱")
+        lbl.setObjectName("fieldLabel")
+        root.addWidget(lbl)
+        self.name_edit = QLineEdit(name)
+        self.name_edit.setPlaceholderText("例如：專案資料、參考圖片…")
+        root.addWidget(self.name_edit)
+
+        root.addSpacing(6)
+        lbl2 = QLabel("顏色")
+        lbl2.setObjectName("fieldLabel")
+        root.addWidget(lbl2)
+        row = QHBoxLayout()
+        row.setSpacing(4)
+        self.color_group = QButtonGroup(self)
+        for cname in theme.COLOR_ORDER:
+            dot = ColorDot(cname, self)
+            dot.setChecked(cname == color)
+            self.color_group.addButton(dot)
+            row.addWidget(dot)
+        add_custom_color_picker(self, row, self.color_group, color)
+        row.addStretch(1)
+        root.addLayout(row)
+
+        root.addSpacing(10)
+        buttons = QHBoxLayout()
+        hint = QLabel("Enter 儲存　·　Esc 取消")
+        hint.setObjectName("dialogHint")
+        buttons.addWidget(hint)
+        buttons.addStretch(1)
+        cancel = QPushButton("取消")
+        cancel.clicked.connect(self.reject)
+        save = QPushButton("儲存")
+        save.setObjectName("primary")
+        save.setDefault(True)
+        save.clicked.connect(self._save)
+        buttons.addWidget(cancel)
+        buttons.addWidget(save)
+        root.addLayout(buttons)
+        self.name_edit.setFocus()
+        self.name_edit.selectAll()
+
+    def _save(self) -> None:
+        btn = self.color_group.checkedButton()
+        color = btn.color_name if isinstance(btn, ColorDot) else "yellow"
+        self._result = (self.name_edit.text().strip() or "未命名群組", color)
+        self.accept()
+
+    def result_values(self) -> tuple[str, str]:
+        assert self._result is not None
+        return self._result

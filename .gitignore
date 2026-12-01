@@ -1,0 +1,18 @@
+# 打包輸出
+build/
+dist/
+_data_keep/
+*.spec
+
+# Python
+__pycache__/
+*.pyc
+
+# 開發時產生的使用者資料（不要上傳）
+pinboard.db*
+images/
+backups/
+data/
+
+# 本機助理設定
+CLAUDE.md

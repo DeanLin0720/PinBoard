@@ -1,0 +1,721 @@
+"""SQLite 存取：便利貼 CRUD、軟刪除與復原、設定值、圖片檔管理。"""
+from __future__ import annotations
+
+import json
+import shutil
+import sqlite3
+import uuid
+from dataclasses import dataclass
+from datetime import datetime, timedelta
+from pathlib import Path
+from typing import Any, Iterable
+
+NOTE_TYPES = ("text", "img", "link", "file")
+_NOTE_COLS = "id, type, color, title, body, image_path, x, y, width, z, created_at, updated_at, deleted"
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS notes (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    type        TEXT NOT NULL CHECK(type IN ('text','img','link','file')),
+    color       TEXT NOT NULL DEFAULT 'yellow',
+    title       TEXT NOT NULL DEFAULT '',
+    body        TEXT NOT NULL DEFAULT '',
+    image_path  TEXT,
+    x           REAL NOT NULL DEFAULT 0,
+    y           REAL NOT NULL DEFAULT 0,
+    width       REAL NOT NULL DEFAULT 240,
+    z           INTEGER NOT NULL DEFAULT 0,
+    created_at  TEXT NOT NULL,
+    updated_at  TEXT NOT NULL,
+    deleted     INTEGER NOT NULL DEFAULT 0,
+    hide_preview INTEGER NOT NULL DEFAULT 0,  -- 預覽（圖片／網址／檔案／完成的清單）是否收起
+    tags        TEXT NOT NULL DEFAULT '',      -- 標籤，以逗號分隔
+    pinned      INTEGER NOT NULL DEFAULT 0,    -- 釘選：固定位置、不被自動排列移動
+    due_at      TEXT,                          -- 提醒時間（ISO），NULL 表示沒有
+    reminded    INTEGER NOT NULL DEFAULT 0,    -- 是否已提醒過
+    board_id    INTEGER NOT NULL DEFAULT 1,    -- 所屬佈告欄
+    archived    INTEGER NOT NULL DEFAULT 0,    -- 封存（不顯示在面板，也不會被自動清除）
+    repeat      TEXT NOT NULL DEFAULT '',      -- 重複提醒：'' / daily / weekdays / weekly / monthly
+    ocr_text    TEXT NOT NULL DEFAULT ''       -- 圖片文字辨識結果（供搜尋）
+);
+
+CREATE TABLE IF NOT EXISTS groups (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    kind        TEXT NOT NULL DEFAULT 'custom',  -- 目前只使用 custom（保留欄位供日後擴充）
+    name        TEXT NOT NULL DEFAULT '',
+    color       TEXT NOT NULL DEFAULT 'yellow',
+    x           REAL NOT NULL DEFAULT 0,
+    y           REAL NOT NULL DEFAULT 0,
+    width       REAL NOT NULL DEFAULT 520,
+    height      REAL NOT NULL DEFAULT 360,
+    z           INTEGER NOT NULL DEFAULT 0,
+    created_at  TEXT NOT NULL,
+    updated_at  TEXT NOT NULL,
+    deleted     INTEGER NOT NULL DEFAULT 0,
+    collapsed   INTEGER NOT NULL DEFAULT 0,  -- 群組是否收合
+    board_id    INTEGER NOT NULL DEFAULT 1   -- 所屬佈告欄
+);
+
+CREATE TABLE IF NOT EXISTS boards (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    name        TEXT NOT NULL DEFAULT '',
+    sort        INTEGER NOT NULL DEFAULT 0,
+    created_at  TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS links (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    src         INTEGER NOT NULL,
+    dst         INTEGER NOT NULL,
+    created_at  TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS note_history (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    note_id     INTEGER NOT NULL,
+    title       TEXT NOT NULL DEFAULT '',
+    body        TEXT NOT NULL DEFAULT '',
+    color       TEXT NOT NULL DEFAULT '',
+    tags        TEXT NOT NULL DEFAULT '',
+    saved_at    TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS clip_history (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    kind        TEXT NOT NULL,              -- text / link / img / files
+    text        TEXT NOT NULL DEFAULT '',
+    image_name  TEXT,
+    created_at  TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS settings (
+    key   TEXT PRIMARY KEY,
+    value TEXT
+);
+"""
+
+_UPDATABLE = {"type", "color", "title", "body", "image_path", "x", "y", "width", "z", "hide_preview",
+              "tags", "pinned", "due_at", "reminded", "board_id", "archived", "repeat", "ocr_text"}
+
+
+def now_iso() -> str:
+    return datetime.now().isoformat(timespec="seconds")
+
+
+@dataclass
+class Note:
+    id: int
+    type: str
+    color: str
+    title: str
+    body: str
+    image_path: str | None
+    x: float
+    y: float
+    width: float
+    z: int
+    created_at: str
+    updated_at: str
+    deleted: int = 0
+    hide_preview: int = 0
+    tags: str = ""
+    pinned: int = 0
+    due_at: str | None = None
+    reminded: int = 0
+    board_id: int = 1
+    archived: int = 0
+    repeat: str = ""
+    ocr_text: str = ""
+
+    def tag_list(self) -> list[str]:
+        return [t for t in (s.strip() for s in self.tags.split(",")) if t]
+
+
+@dataclass
+class Group:
+    id: int
+    kind: str
+    name: str
+    color: str
+    x: float
+    y: float
+    width: float
+    height: float
+    z: int
+    created_at: str
+    updated_at: str
+    deleted: int = 0
+    collapsed: int = 0
+    board_id: int = 1
+
+
+@dataclass
+class BoardInfo:
+    id: int
+    name: str
+    sort: int
+    created_at: str
+
+
+_GROUP_UPDATABLE = {"kind", "name", "color", "x", "y", "width", "height", "z", "collapsed", "board_id"}
+
+
+def parse_tags(text: str) -> str:
+    """「工作, #急件 ,個人」→「工作,急件,個人」（去掉 #、空白與重複）。"""
+    seen = []
+    for raw in text.replace("，", ",").replace("#", ",").split(","):
+        t = raw.strip()
+        if t and t not in seen:
+            seen.append(t)
+    return ",".join(seen)
+
+
+def default_data_dir() -> Path:
+    from PySide6.QtCore import QStandardPaths
+    loc = QStandardPaths.writableLocation(QStandardPaths.StandardLocation.AppDataLocation)
+    return Path(loc) if loc else Path.home() / ".pinboard"
+
+
+class Storage:
+    def __init__(self, data_dir: Path | str | None = None):
+        self.data_dir = Path(data_dir) if data_dir else default_data_dir()
+        self.images_dir = self.data_dir / "images"
+        self.images_dir.mkdir(parents=True, exist_ok=True)
+        self.db_path = self.data_dir / "pinboard.db"
+        self.conn = sqlite3.connect(self.db_path)
+        self.conn.row_factory = sqlite3.Row
+        self.conn.executescript(SCHEMA)
+        self._migrate()
+        self.conn.commit()
+        if not self.all_boards():
+            self.conn.execute("INSERT INTO boards (id, name, sort, created_at) VALUES (1, '佈告欄', 0, ?)",
+                              (now_iso(),))
+            self.conn.commit()
+        cur = self.get_setting("current_board", 1)
+        ids = [b.id for b in self.all_boards()]
+        self.board_id = cur if cur in ids else ids[0]
+
+    def _migrate(self) -> None:
+        """舊版資料庫補上新欄位。"""
+        cols = {r[1] for r in self.conn.execute("PRAGMA table_info(groups)")}
+        if "collapsed" not in cols:
+            self.conn.execute("ALTER TABLE groups ADD COLUMN collapsed INTEGER NOT NULL DEFAULT 0")
+        # 舊版 notes 表的 CHECK 不含 'file'：重建資料表（保留 id 與所有資料）
+        row = self.conn.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='notes'").fetchone()
+        if row and "'file'" not in row[0]:
+            create = SCHEMA.split("CREATE TABLE IF NOT EXISTS groups")[0]
+            self.conn.commit()
+            self.conn.executescript(
+                "BEGIN;"
+                "ALTER TABLE notes RENAME TO notes_old;"
+                + create +
+                f"INSERT INTO notes ({_NOTE_COLS}) SELECT {_NOTE_COLS} FROM notes_old;"
+                "DROP TABLE notes_old;"
+                "COMMIT;")
+        cols = {r[1] for r in self.conn.execute("PRAGMA table_info(notes)")}
+        for name, decl in (("hide_preview", "INTEGER NOT NULL DEFAULT 0"),
+                           ("tags", "TEXT NOT NULL DEFAULT ''"),
+                           ("pinned", "INTEGER NOT NULL DEFAULT 0"),
+                           ("due_at", "TEXT"),
+                           ("reminded", "INTEGER NOT NULL DEFAULT 0"),
+                           ("board_id", "INTEGER NOT NULL DEFAULT 1"),
+                           ("archived", "INTEGER NOT NULL DEFAULT 0"),
+                           ("repeat", "TEXT NOT NULL DEFAULT ''"),
+                           ("ocr_text", "TEXT NOT NULL DEFAULT ''")):
+            if name not in cols:
+                self.conn.execute(f"ALTER TABLE notes ADD COLUMN {name} {decl}")
+        cols = {r[1] for r in self.conn.execute("PRAGMA table_info(groups)")}
+        if "board_id" not in cols:
+            self.conn.execute("ALTER TABLE groups ADD COLUMN board_id INTEGER NOT NULL DEFAULT 1")
+
+    def close(self) -> None:
+        self.conn.close()
+
+    # ------------------------------------------------------------ notes
+    @staticmethod
+    def _to_note(row: sqlite3.Row) -> Note:
+        return Note(**dict(row))
+
+    def all_notes(self) -> list[Note]:
+        rows = self.conn.execute(
+            "SELECT * FROM notes WHERE deleted = 0 AND archived = 0 AND board_id = ? ORDER BY z, id",
+            (self.board_id,)).fetchall()
+        return [self._to_note(r) for r in rows]
+
+    def archived_notes(self) -> list[Note]:
+        """目前佈告欄封存的便利貼（最近封存的在前）。"""
+        rows = self.conn.execute(
+            "SELECT * FROM notes WHERE deleted = 0 AND archived = 1 AND board_id = ?"
+            " ORDER BY updated_at DESC, id DESC", (self.board_id,)).fetchall()
+        return [self._to_note(r) for r in rows]
+
+    def set_archived(self, ids: Iterable[int], archived: bool) -> None:
+        ts = now_iso()
+        self.conn.executemany("UPDATE notes SET archived = ?, updated_at = ? WHERE id = ?",
+                              [(1 if archived else 0, ts, i) for i in ids])
+        self.conn.commit()
+
+    def deleted_notes(self) -> list[Note]:
+        """目前佈告欄的垃圾桶（最近刪除的在前）。"""
+        rows = self.conn.execute(
+            "SELECT * FROM notes WHERE deleted = 1 AND board_id = ? ORDER BY updated_at DESC, id DESC",
+            (self.board_id,)).fetchall()
+        return [self._to_note(r) for r in rows]
+
+    def delete_forever(self, ids: Iterable[int]) -> None:
+        """永久刪除（垃圾桶內），連同不再被使用的圖片檔。"""
+        ids = list(ids)
+        rows = self.conn.execute(
+            f"SELECT image_path FROM notes WHERE id IN ({','.join('?' * len(ids))})", ids).fetchall() if ids else []
+        self.conn.executemany("DELETE FROM notes WHERE id = ? AND deleted = 1", [(i,) for i in ids])
+        self.conn.execute("DELETE FROM note_history WHERE note_id NOT IN (SELECT id FROM notes)")
+        self.conn.commit()
+        for r in rows:
+            if r["image_path"]:
+                self.remove_image_if_unused(r["image_path"])
+
+    def due_notes(self, until_iso: str) -> list[Note]:
+        """所有佈告欄中提醒時間已到、還沒提醒過的便利貼。"""
+        rows = self.conn.execute(
+            "SELECT * FROM notes WHERE deleted = 0 AND archived = 0 AND reminded = 0"
+            " AND due_at IS NOT NULL AND due_at <= ?",
+            (until_iso,)).fetchall()
+        return [self._to_note(r) for r in rows]
+
+    def get_note(self, note_id: int) -> Note | None:
+        row = self.conn.execute("SELECT * FROM notes WHERE id = ?", (note_id,)).fetchone()
+        return self._to_note(row) if row else None
+
+    def count_all(self, include_deleted: bool = True) -> int:
+        sql = "SELECT COUNT(*) FROM notes" + ("" if include_deleted else " WHERE deleted = 0")
+        return self.conn.execute(sql).fetchone()[0]
+
+    def max_z(self) -> int:
+        v = self.conn.execute("SELECT MAX(z) FROM notes WHERE deleted = 0 AND board_id = ?",
+                              (self.board_id,)).fetchone()[0]
+        return int(v) if v is not None else 0
+
+    def min_z(self) -> int:
+        v = self.conn.execute("SELECT MIN(z) FROM notes WHERE deleted = 0").fetchone()[0]
+        return int(v) if v is not None else 0
+
+    def add_note(self, type: str, title: str = "", body: str = "", color: str = "yellow",
+                 image_path: str | None = None, x: float = 0.0, y: float = 0.0,
+                 width: float = 240.0, z: int | None = None) -> Note:
+        if type not in NOTE_TYPES:
+            raise ValueError(f"未知的便利貼類型：{type}")
+        if z is None:
+            z = self.max_z() + 1
+        ts = now_iso()
+        cur = self.conn.execute(
+            "INSERT INTO notes (type, color, title, body, image_path, x, y, width, z, created_at, updated_at,"
+            " board_id) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+            (type, color, title, body, image_path, max(0.0, x), max(0.0, y), width, z, ts, ts, self.board_id),
+        )
+        self.conn.commit()
+        return self.get_note(cur.lastrowid)  # type: ignore[return-value]
+
+    def update_note(self, note_id: int, **fields: Any) -> None:
+        cols = [k for k in fields if k in _UPDATABLE]
+        if not cols:
+            return
+        sets = ", ".join(f"{c} = ?" for c in cols) + ", updated_at = ?"
+        values = [fields[c] for c in cols] + [now_iso(), note_id]
+        self.conn.execute(f"UPDATE notes SET {sets} WHERE id = ?", values)
+        self.conn.commit()
+
+    def update_positions(self, items: Iterable[tuple[int, float, float]]) -> None:
+        ts = now_iso()
+        self.conn.executemany(
+            "UPDATE notes SET x = ?, y = ?, updated_at = ? WHERE id = ?",
+            [(max(0.0, x), max(0.0, y), ts, nid) for nid, x, y in items],
+        )
+        self.conn.commit()
+
+    def set_z(self, note_id: int, z: int) -> None:
+        self.conn.execute("UPDATE notes SET z = ? WHERE id = ?", (z, note_id))
+        self.conn.commit()
+
+    def soft_delete(self, ids: Iterable[int]) -> None:
+        ts = now_iso()
+        self.conn.executemany("UPDATE notes SET deleted = 1, updated_at = ? WHERE id = ?",
+                              [(ts, i) for i in ids])
+        self.conn.commit()
+
+    def restore(self, ids: Iterable[int]) -> None:
+        ts = now_iso()
+        self.conn.executemany("UPDATE notes SET deleted = 0, updated_at = ? WHERE id = ?",
+                              [(ts, i) for i in ids])
+        self.conn.commit()
+
+    def purge_deleted(self, days: int = 7) -> int:
+        """清除 deleted = 1 且超過 days 天的資料，連同不再被使用的圖片檔。"""
+        cutoff = (datetime.now() - timedelta(days=days)).isoformat(timespec="seconds")
+        self.conn.execute("DELETE FROM groups WHERE deleted = 1 AND updated_at < ?", (cutoff,))
+        self.conn.commit()
+        rows = self.conn.execute(
+            "SELECT id, image_path FROM notes WHERE deleted = 1 AND updated_at < ?", (cutoff,)
+        ).fetchall()
+        if not rows:
+            return 0
+        self.conn.executemany("DELETE FROM notes WHERE id = ?", [(r["id"],) for r in rows])
+        self.conn.execute("DELETE FROM links WHERE src NOT IN (SELECT id FROM notes)"
+                          " OR dst NOT IN (SELECT id FROM notes)")
+        self.conn.execute("DELETE FROM note_history WHERE note_id NOT IN (SELECT id FROM notes)")
+        self.conn.commit()
+        for r in rows:
+            if r["image_path"]:
+                self.remove_image_if_unused(r["image_path"])
+        return len(rows)
+
+    # ------------------------------------------------------------ groups
+    def all_groups(self) -> list[Group]:
+        rows = self.conn.execute("SELECT * FROM groups WHERE deleted = 0 AND board_id = ? ORDER BY z, id",
+                                 (self.board_id,)).fetchall()
+        return [Group(**dict(r)) for r in rows]
+
+    def get_group(self, group_id: int) -> Group | None:
+        row = self.conn.execute("SELECT * FROM groups WHERE id = ?", (group_id,)).fetchone()
+        return Group(**dict(row)) if row else None
+
+    def add_group(self, name: str, color: str = "yellow", x: float = 0.0, y: float = 0.0,
+                  width: float = 520.0, height: float = 360.0, kind: str = "custom",
+                  z: int | None = None) -> Group:
+        if z is None:
+            v = self.conn.execute("SELECT MAX(z) FROM groups WHERE deleted = 0").fetchone()[0]
+            z = (int(v) if v is not None else 0) + 1
+        ts = now_iso()
+        cur = self.conn.execute(
+            "INSERT INTO groups (kind, name, color, x, y, width, height, z, created_at, updated_at, board_id)"
+            " VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+            (kind, name, color, max(0.0, x), max(0.0, y), width, height, z, ts, ts, self.board_id),
+        )
+        self.conn.commit()
+        return self.get_group(cur.lastrowid)  # type: ignore[return-value]
+
+    def update_group(self, group_id: int, **fields: Any) -> None:
+        cols = [k for k in fields if k in _GROUP_UPDATABLE]
+        if not cols:
+            return
+        sets = ", ".join(f"{c} = ?" for c in cols) + ", updated_at = ?"
+        values = [fields[c] for c in cols] + [now_iso(), group_id]
+        self.conn.execute(f"UPDATE groups SET {sets} WHERE id = ?", values)
+        self.conn.commit()
+
+    def set_group_deleted(self, group_ids: Iterable[int], deleted: bool) -> None:
+        ts = now_iso()
+        self.conn.executemany("UPDATE groups SET deleted = ?, updated_at = ? WHERE id = ?",
+                              [(1 if deleted else 0, ts, g) for g in group_ids])
+        self.conn.commit()
+
+    # ------------------------------------------------------------ 修改歷史
+    def add_history(self, note: "Note", keep: int = 30) -> None:
+        """把便利貼目前的內容存成一個歷史版本（與最新一筆相同就不存）。"""
+        last = self.conn.execute("SELECT title, body, color, tags FROM note_history WHERE note_id = ?"
+                                 " ORDER BY id DESC LIMIT 1", (note.id,)).fetchone()
+        if last and tuple(last) == (note.title, note.body, note.color, note.tags):
+            return
+        self.conn.execute("INSERT INTO note_history (note_id, title, body, color, tags, saved_at)"
+                          " VALUES (?,?,?,?,?,?)", (note.id, note.title, note.body, note.color, note.tags, now_iso()))
+        self.conn.execute("DELETE FROM note_history WHERE note_id = ? AND id NOT IN"
+                          " (SELECT id FROM note_history WHERE note_id = ? ORDER BY id DESC LIMIT ?)",
+                          (note.id, note.id, keep))
+        self.conn.commit()
+
+    def history(self, note_id: int) -> list[dict]:
+        rows = self.conn.execute("SELECT * FROM note_history WHERE note_id = ? ORDER BY id DESC",
+                                 (note_id,)).fetchall()
+        return [dict(r) for r in rows]
+
+    def history_count(self, note_id: int) -> int:
+        return self.conn.execute("SELECT COUNT(*) FROM note_history WHERE note_id = ?", (note_id,)).fetchone()[0]
+
+    # ------------------------------------------------------------ 剪貼簿歷史
+    def clip_items(self) -> list[dict]:
+        return [dict(r) for r in self.conn.execute("SELECT * FROM clip_history ORDER BY id DESC").fetchall()]
+
+    def add_clip(self, kind: str, text: str = "", image_name: str | None = None, keep: int = 50) -> bool:
+        last = self.conn.execute("SELECT kind, text, image_name FROM clip_history ORDER BY id DESC LIMIT 1").fetchone()
+        if last and last["kind"] == kind and last["text"] == text and kind != "img":
+            return False
+        # 同樣的文字出現過：移到最前面
+        if kind != "img":
+            self.conn.execute("DELETE FROM clip_history WHERE kind = ? AND text = ?", (kind, text))
+        self.conn.execute("INSERT INTO clip_history (kind, text, image_name, created_at) VALUES (?,?,?,?)",
+                          (kind, text, image_name, now_iso()))
+        old = self.conn.execute("SELECT id, image_name FROM clip_history ORDER BY id DESC LIMIT -1 OFFSET ?",
+                                (keep,)).fetchall()
+        self.conn.executemany("DELETE FROM clip_history WHERE id = ?", [(r["id"],) for r in old])
+        self.conn.commit()
+        for r in old:
+            if r["image_name"]:
+                self.remove_image_if_unused(r["image_name"])
+        return True
+
+    def remove_clips(self, ids: Iterable[int] | None = None) -> None:
+        """刪除剪貼簿歷史（ids 為 None 表示全部清除）。"""
+        if ids is None:
+            rows = self.conn.execute("SELECT image_name FROM clip_history").fetchall()
+            self.conn.execute("DELETE FROM clip_history")
+        else:
+            ids = list(ids)
+            q = ",".join("?" * len(ids)) or "NULL"
+            rows = self.conn.execute(f"SELECT image_name FROM clip_history WHERE id IN ({q})", ids).fetchall()
+            self.conn.execute(f"DELETE FROM clip_history WHERE id IN ({q})", ids)
+        self.conn.commit()
+        for r in rows:
+            if r["image_name"]:
+                self.remove_image_if_unused(r["image_name"])
+
+    # ------------------------------------------------------------ links（便利貼之間的連線）
+    def all_links(self) -> list[tuple[int, int, int]]:
+        """目前佈告欄的連線 (id, src, dst)；兩端都要是還在面板上的便利貼。"""
+        rows = self.conn.execute(
+            "SELECT l.id, l.src, l.dst FROM links l JOIN notes a ON a.id = l.src JOIN notes b ON b.id = l.dst"
+            " WHERE a.board_id = ? AND b.board_id = ? ORDER BY l.id", (self.board_id, self.board_id)).fetchall()
+        return [(r[0], r[1], r[2]) for r in rows]
+
+    def add_link(self, src: int, dst: int) -> int | None:
+        if src == dst:
+            return None
+        row = self.conn.execute("SELECT id FROM links WHERE (src = ? AND dst = ?) OR (src = ? AND dst = ?)",
+                                (src, dst, dst, src)).fetchone()
+        if row:
+            return None
+        cur = self.conn.execute("INSERT INTO links (src, dst, created_at) VALUES (?, ?, ?)", (src, dst, now_iso()))
+        self.conn.commit()
+        return cur.lastrowid
+
+    def remove_link(self, link_id: int) -> None:
+        self.conn.execute("DELETE FROM links WHERE id = ?", (link_id,))
+        self.conn.commit()
+
+    def remove_links_of(self, note_ids: Iterable[int]) -> list[tuple[int, int]]:
+        ids = list(note_ids)
+        if not ids:
+            return []
+        q = ",".join("?" * len(ids))
+        rows = self.conn.execute(f"SELECT src, dst FROM links WHERE src IN ({q}) OR dst IN ({q})", ids + ids).fetchall()
+        self.conn.execute(f"DELETE FROM links WHERE src IN ({q}) OR dst IN ({q})", ids + ids)
+        self.conn.commit()
+        return [(r[0], r[1]) for r in rows]
+
+    # ------------------------------------------------------------ backups
+    @property
+    def backups_dir(self) -> Path:
+        return self.data_dir / "backups"
+
+    def list_backups(self) -> list[Path]:
+        d = self.backups_dir
+        return sorted(d.glob("pinboard-*.db"), reverse=True) if d.is_dir() else []
+
+    def backup(self, keep: int = 14, tag: str = "") -> Path:
+        """把資料庫備份到 backups/pinboard-日期時間.db；圖片另存到 backups/images（只增不改），保留最新 keep 份。"""
+        d = self.backups_dir
+        (d / "images").mkdir(parents=True, exist_ok=True)
+        name = f"pinboard-{datetime.now().strftime('%Y%m%d-%H%M%S')}{tag}.db"
+        dest = d / name
+        out = sqlite3.connect(dest)
+        try:
+            self.conn.commit()
+            self.conn.backup(out)
+        finally:
+            out.close()
+        for r in self.conn.execute("SELECT DISTINCT image_path FROM notes WHERE image_path IS NOT NULL"):
+            src = self.images_dir / r[0]
+            if src.is_file() and not (d / "images" / r[0]).exists():
+                try:
+                    shutil.copy2(src, d / "images" / r[0])
+                except OSError:
+                    pass
+        self.set_setting("last_backup", now_iso())
+        self.prune_backups(keep)
+        return dest
+
+    def prune_backups(self, keep: int) -> None:
+        backups = self.list_backups()
+        for old in backups[keep:]:
+            try:
+                old.unlink()
+            except OSError:
+                pass
+        # 不再被任何備份或目前資料使用的備份圖片
+        used = {r[0] for r in self.conn.execute("SELECT DISTINCT image_path FROM notes WHERE image_path IS NOT NULL")}
+        for b in backups[:keep]:
+            try:
+                c = sqlite3.connect(b)
+                used |= {r[0] for r in c.execute("SELECT DISTINCT image_path FROM notes WHERE image_path IS NOT NULL")}
+                c.close()
+            except sqlite3.Error:
+                return              # 讀不到某份備份時不清圖片，以免誤刪
+        img_dir = self.backups_dir / "images"
+        if img_dir.is_dir():
+            for f in img_dir.iterdir():
+                if f.name not in used:
+                    try:
+                        f.unlink()
+                    except OSError:
+                        pass
+
+    def backup_due(self, hours: float = 24.0) -> bool:
+        last = self.get_setting("last_backup")
+        if not last:
+            return True
+        try:
+            return datetime.now() - datetime.fromisoformat(last) >= timedelta(hours=hours)
+        except (TypeError, ValueError):
+            return True
+
+    def restore_backup(self, path: Path | str) -> None:
+        """用備份取代目前資料（先另存一份目前資料），並補回備份用到的圖片。"""
+        path = Path(path)
+        check = sqlite3.connect(path)
+        try:
+            check.execute("SELECT COUNT(*) FROM notes").fetchone()
+            names = [r[0] for r in check.execute("SELECT DISTINCT image_path FROM notes WHERE image_path IS NOT NULL")]
+        finally:
+            check.close()
+        self.backup(keep=10_000, tag="-before-restore")
+        src = sqlite3.connect(path)
+        try:
+            src.backup(self.conn)
+        finally:
+            src.close()
+        self.conn.executescript(SCHEMA)
+        self._migrate()
+        self.conn.commit()
+        for n in names:
+            dst = self.images_dir / n
+            bak = self.backups_dir / "images" / n
+            if not dst.exists() and bak.is_file():
+                try:
+                    shutil.copy2(bak, dst)
+                except OSError:
+                    pass
+        ids = [b.id for b in self.all_boards()]
+        if not ids:
+            self.conn.execute("INSERT INTO boards (id, name, sort, created_at) VALUES (1, '佈告欄', 0, ?)",
+                              (now_iso(),))
+            self.conn.commit()
+            ids = [1]
+        cur = self.get_setting("current_board", 1)
+        self.board_id = cur if cur in ids else ids[0]
+
+    # ------------------------------------------------------------ boards
+    def all_boards(self) -> list[BoardInfo]:
+        rows = self.conn.execute("SELECT * FROM boards ORDER BY sort, id").fetchall()
+        return [BoardInfo(**dict(r)) for r in rows]
+
+    def add_board(self, name: str) -> BoardInfo:
+        v = self.conn.execute("SELECT MAX(sort) FROM boards").fetchone()[0]
+        cur = self.conn.execute("INSERT INTO boards (name, sort, created_at) VALUES (?, ?, ?)",
+                                (name, (int(v) if v is not None else 0) + 1, now_iso()))
+        self.conn.commit()
+        row = self.conn.execute("SELECT * FROM boards WHERE id = ?", (cur.lastrowid,)).fetchone()
+        return BoardInfo(**dict(row))
+
+    def rename_board(self, board_id: int, name: str) -> None:
+        self.conn.execute("UPDATE boards SET name = ? WHERE id = ?", (name, board_id))
+        self.conn.commit()
+
+    def reorder_boards(self, ids: list[int]) -> None:
+        self.conn.executemany("UPDATE boards SET sort = ? WHERE id = ?", [(i, b) for i, b in enumerate(ids)])
+        self.conn.commit()
+
+    def delete_board(self, board_id: int) -> None:
+        """刪除佈告欄：其中的便利貼移到垃圾桶不再適用，直接永久刪除（呼叫前請先確認）。"""
+        rows = self.conn.execute("SELECT image_path FROM notes WHERE board_id = ?", (board_id,)).fetchall()
+        self.conn.execute("DELETE FROM notes WHERE board_id = ?", (board_id,))
+        self.conn.execute("DELETE FROM groups WHERE board_id = ?", (board_id,))
+        self.conn.execute("DELETE FROM boards WHERE id = ?", (board_id,))
+        self.conn.execute("DELETE FROM links WHERE src NOT IN (SELECT id FROM notes)"
+                          " OR dst NOT IN (SELECT id FROM notes)")
+        self.conn.execute("DELETE FROM note_history WHERE note_id NOT IN (SELECT id FROM notes)")
+        self.conn.commit()
+        for r in rows:
+            if r["image_path"]:
+                self.remove_image_if_unused(r["image_path"])
+
+    def set_current_board(self, board_id: int) -> None:
+        self.board_id = board_id
+        self.set_setting("current_board", board_id)
+
+    def board_note_count(self, board_id: int) -> int:
+        return self.conn.execute("SELECT COUNT(*) FROM notes WHERE deleted = 0 AND archived = 0 AND board_id = ?",
+                                 (board_id,)).fetchone()[0]
+
+    def move_notes_to_board(self, ids: Iterable[int], board_id: int) -> None:
+        self.conn.executemany("UPDATE notes SET board_id = ?, updated_at = ? WHERE id = ?",
+                              [(board_id, now_iso(), i) for i in ids])
+        self.conn.commit()
+
+    # ------------------------------------------------------------ images
+    def image_file(self, name: str | None) -> Path | None:
+        if not name:
+            return None
+        return self.images_dir / name
+
+    def new_image_name(self, ext: str) -> str:
+        ext = ext.lower() if ext else ".png"
+        if not ext.startswith("."):
+            ext = "." + ext
+        return uuid.uuid4().hex + ext
+
+    def import_image_file(self, src: str | Path) -> str:
+        """複製一份圖片進 images/，回傳新檔名。"""
+        src = Path(src)
+        name = self.new_image_name(src.suffix or ".png")
+        shutil.copy2(src, self.images_dir / name)
+        return name
+
+    def remove_image_if_unused(self, name: str) -> None:
+        used = self.conn.execute("SELECT COUNT(*) FROM notes WHERE image_path = ?", (name,)).fetchone()[0]
+        used += self.conn.execute("SELECT COUNT(*) FROM clip_history WHERE image_name = ?", (name,)).fetchone()[0]
+        if used:
+            return
+        path = self.images_dir / name
+        try:
+            if path.is_file():
+                path.unlink()
+        except OSError:
+            pass
+
+    # ------------------------------------------------------------ settings
+    def get_setting(self, key: str, default: Any = None) -> Any:
+        row = self.conn.execute("SELECT value FROM settings WHERE key = ?", (key,)).fetchone()
+        if row is None or row[0] is None:
+            return default
+        try:
+            return json.loads(row[0])
+        except (TypeError, ValueError):
+            return default
+
+    def set_setting(self, key: str, value: Any) -> None:
+        self.conn.execute(
+            "INSERT INTO settings (key, value) VALUES (?, ?)"
+            " ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            (key, json.dumps(value, ensure_ascii=False)),
+        )
+        self.conn.commit()
+
+
+SAMPLE_NOTES = [
+    dict(type="text", color="yellow", x=40, y=80, title="本週待辦",
+         body="• 回覆客戶報價\n• 更新 ADB GUI 截圖\n• 週五前預約會議室"),
+    dict(type="link", color="blue", x=320, y=70, title="Qt for Python 文件",
+         body="https://doc.qt.io/qtforpython-6"),
+    dict(type="text", color="pink", x=330, y=230, title="靈感",
+         body="便利貼可以釘選在最上層，雙擊即可編輯內容。"),
+    dict(type="text", color="yellow", x=60, y=330, title="下午 3:00",
+         body="打電話給供應商確認出貨日"),
+]
+
+
+def seed_samples(storage: Storage) -> bool:
+    """第一次啟動（資料庫是空的）時放上「使用說明」便利貼。回傳是否有新增。"""
+    if storage.count_all() > 0 or storage.get_setting("seeded", False):
+        return False
+    from .guide import add_guide
+    add_guide(storage, 40.0, 40.0)
+    storage.set_setting("seeded", True)
+    return True

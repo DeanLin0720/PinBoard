@@ -1,0 +1,2907 @@
+"""佈告欄畫布：點格背景、便利貼拖曳／選取／篩選／搜尋、縮放與捲動、浮動篩選列與提示列。"""
+from __future__ import annotations
+
+import math
+from collections import deque
+from pathlib import Path
+
+from PySide6.QtCore import (QEasingCurve, QMimeData, QPoint, QPointF, QRect, QRectF, QSize, Qt, QTimer, QUrl,
+                            QVariantAnimation, Signal)
+from PySide6.QtGui import QColor, QDesktopServices, QImage, QPainter, QPen, QPixmap
+from PySide6.QtWidgets import (QApplication, QButtonGroup, QDialog, QFileDialog, QFrame,
+                               QHBoxLayout, QLabel, QPushButton, QScrollArea, QSizePolicy,
+                               QWidget)
+
+from . import icons, theme
+from .clipboard import (IMAGE_FILTER, NoteSpec, can_accept, domain_of, spec_from_file,
+                        spec_from_image_file, specs_from_mime)
+from .board_features import (ALIGN_OPTIONS, REPEAT_LABELS, SORT_OPTIONS, THEME_OPTIONS, BoardFeatures,
+                             next_due)
+from .group_widget import GROUP_HEADER_H as GROUP_HEADER
+from .group_widget import MIN_H as GROUP_MIN_H
+from .group_widget import MIN_W as GROUP_MIN_W
+from .group_widget import PAD as GROUP_PAD
+from .group_widget import GroupWidget
+from .link_preview import PreviewFetcher
+from .note_editor import GroupEditor, NoteEditor
+from .note_widget import NoteWidget
+from .storage import Storage
+
+ZOOM_MIN = 0.5
+ZOOM_MAX = 2.0
+DOT_SPACING = 22.0
+EXTENT_MARGIN = 24.0      # 內容右下方保留的空白
+SPAWN_OFFSET = 24.0
+UNDO_LIMIT = 50  # 至少保留最近 20 筆刪除紀錄
+FILTERS = ["all", "text", "img", "link", "file"]
+ARRANGE_GAP = 16.0
+GROUP_TOP_MIN = 0.0
+
+
+class _PosEvent:
+    """自動捲動時重跑拖曳用：只提供拖曳程式會用到的游標位置。"""
+
+    def __init__(self, gpos: QPointF, widget: QWidget):
+        self._g = QPointF(gpos)
+        self._w = widget
+
+    def globalPosition(self) -> QPointF:  # noqa: N802
+        return self._g
+
+    def position(self) -> QPointF:
+        return QPointF(self._w.mapFromGlobal(self._g))
+
+
+class Board(BoardFeatures, QWidget):
+    counts_changed = Signal(object)    # dict: all/text/img/link/file -> int
+    filter_changed = Signal(str)
+    tags_changed = Signal(object)      # [(標籤, 張數)]
+    tag_filter_changed = Signal(object)   # str | None
+    zoom_changed = Signal(float)
+    undoable = Signal(str)             # 可復原的動作完成（顯示含「復原」的提示）
+    board_switched = Signal(int)       # 切換到另一個佈告欄
+    boards_changed = Signal()          # 佈告欄清單或各佈告欄張數改變
+    message = Signal(str)
+    theme_changed = Signal(str)        # 切換深色／淺色主題
+
+    def __init__(self, storage: Storage, view: "BoardView"):
+        super().__init__()
+        self.storage = storage
+        self.view = view
+        self.zoom = 1.0
+        self.notes: dict[int, NoteWidget] = {}
+        self.groups: dict[int, GroupWidget] = {}
+        self.selection: set[int] = set()
+        self.selected_group: int | None = None
+        self.filter_type = "all"
+        self.tag_filter: str | None = None
+        self.search_text = ""
+        self._drag: dict | None = None
+        self._gdrag: dict | None = None
+        self._undo: deque[dict] = deque(maxlen=UNDO_LIMIT)
+        self._remote_images: dict[tuple, QPointF | None] = {}
+        self._remote_seq = 0
+        self._merge_hint: QLabel | None = None
+        self._collapsed_hidden: dict[int, set[int]] = {}   # 群組 id -> 因收合而隱藏的便利貼
+        self._pan: dict | None = None
+        self._preview_notify: set[int] = set()
+        self.previews = PreviewFetcher(storage, self)
+        self.previews.finished.connect(self._on_preview)
+        self._anim_plan: tuple | None = None       # 自動排列動畫：(notes, groups)
+        self._anim = QVariantAnimation(self)
+        self._anim.setDuration(180)
+        self._anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+        self._anim.setStartValue(0.0)
+        self._anim.setEndValue(1.0)
+        self._anim.valueChanged.connect(self._on_plan_anim)
+        self._anim.finished.connect(self._finish_anim)
+        # 切回程式時重新檢查檔案便利貼（檔案可能在外部被移動或刪除）
+        QApplication.instance().applicationStateChanged.connect(self._on_app_state)
+        self.setAcceptDrops(True)
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self.setAutoFillBackground(False)
+        self.setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent, True)
+        self._init_features()
+
+    # ================================================================== 載入
+    def load_notes(self) -> None:
+        for group in self.storage.all_groups():
+            self._make_group(group)
+        for note in self.storage.all_notes():   # 依 z 由小到大建立，後建立者在上層
+            self._make_widget(note)
+        self._lower_groups()
+        for g in list(self.groups.values()):
+            if g.collapsed:
+                self._hide_collapsed_members(g)
+        # 啟動時整理一次：群組內依欄位排列、面板上互不重疊（直接到位，不播動畫）
+        self.relayout_groups([g for g in self.groups.values() if not g.collapsed])
+        self._finish_anim()
+        self.refresh_group_counts()
+        self.update_extent()
+        self._emit_counts()
+        self.load_links()
+        QTimer.singleShot(800, self._fetch_missing_previews)
+
+    # ================================================================== 多個佈告欄
+    def _unload(self) -> None:
+        """移除畫面上所有便利貼與群組（切換佈告欄用）。"""
+        self._finish_anim()
+        self.stop_edge_scroll()
+        self._drag = None
+        self._gdrag = None
+        self._show_merge_hint(None)
+        for w in self.notes.values():
+            w.hide()
+            w.deleteLater()
+        for g in self.groups.values():
+            g.hide()
+            g.deleteLater()
+        self.notes.clear()
+        self.groups.clear()
+        self._collapsed_hidden.clear()
+        self.selection = set()
+        self.selected_group = None
+        self._undo.clear()
+        self.cancel_link()
+        self.links = {}
+        self._band = None
+        self._band_frame.hide()
+
+    def _save_view_state(self) -> None:
+        views = self.storage.get_setting("board_views", {}) or {}
+        views[str(self.storage.board_id)] = list(self.view.scroll_pos())
+        self.storage.set_setting("board_views", views)
+
+    def switch_board(self, board_id: int) -> None:
+        if board_id == self.storage.board_id or board_id not in {b.id for b in self.storage.all_boards()}:
+            return
+        self._save_view_state()
+        self._unload()
+        self.storage.set_current_board(board_id)
+        self.filter_type = "all"
+        self.tag_filter = None
+        self.load_notes()
+        self.filter_changed.emit("all")
+        self.tag_filter_changed.emit(None)
+        pos = (self.storage.get_setting("board_views", {}) or {}).get(str(board_id), [0, 0])
+        QTimer.singleShot(0, lambda: self.view.set_scroll_pos(*pos))
+        self.board_switched.emit(board_id)
+
+    def move_to_board(self, ws: list[NoteWidget], board_id: int) -> None:
+        """把便利貼移到另一個佈告欄（到那邊時會自動避開重疊）。"""
+        ids = [w.note.id for w in ws if w.note.id in self.notes]
+        if not ids or board_id == self.storage.board_id:
+            return
+        self._finish_anim()
+        src = {g.group.id: g for w in ws if (g := self._group_at(w.logical_rect().center())) is not None
+               and not g.collapsed}
+        self.storage.move_notes_to_board(ids, board_id)
+        for i in ids:
+            w = self.notes.pop(i)
+            w.hide()
+            w.deleteLater()
+            for hidden in self._collapsed_hidden.values():
+                hidden.discard(i)
+        self.selection -= set(ids)
+        if src:
+            self.relayout_groups(list(src.values()))
+        self.refresh_group_counts()
+        self.update_extent()
+        self._emit_counts()
+        name = next((b.name for b in self.storage.all_boards() if b.id == board_id), "")
+        self.message.emit(f"已將 {len(ids)} 張便利貼移到「{name}」")
+
+    def _make_widget(self, note) -> NoteWidget:
+        w = NoteWidget(note, self)
+        self.notes[note.id] = w
+        self._apply_visibility(w)
+        self.schedule_top_raise()     # 新元件預設在最上層，連線圖層要再提上來
+        return w
+
+    def _make_group(self, group) -> GroupWidget:
+        g = GroupWidget(group, self)
+        self.groups[group.id] = g
+        g.show()
+        self.schedule_top_raise()
+        return g
+
+    def _lower_groups(self) -> None:
+        """群組永遠在便利貼下層；z 較大的群組在較上層。連線圖層在最上面。"""
+        for g in sorted(self.groups.values(), key=lambda g: (g.group.z, g.group.id), reverse=True):
+            g.lower()
+        self.raise_top_layers()
+
+    def _restack(self) -> None:
+        for w in sorted(self.notes.values(), key=lambda w: (bool(w.note.pinned), w.note.z, w.note.id)):
+            w.raise_()
+        self._lower_groups()
+
+    # ================================================================== 背景
+    def paintEvent(self, event):  # noqa: N802
+        p = QPainter(self)
+        r = event.rect()
+        p.fillRect(r, QColor(theme.BOARD_BG))
+        spacing = DOT_SPACING * self.zoom
+        if spacing < 4:
+            return
+        size = max(1.0, self.zoom)
+        p.setPen(QPen(QColor(theme.BOARD_DOT), size, Qt.PenStyle.SolidLine, Qt.PenCapStyle.SquareCap))
+        # 只畫重繪範圍內的點；座標用格子編號算（不累加浮點數），迴圈外先算好邊界
+        i0 = math.floor(r.left() / spacing)
+        j0 = math.floor(r.top() / spacing)
+        i1 = math.floor((r.right() + 1) / spacing)
+        j1 = math.floor((r.bottom() + 1) / spacing)
+        xs = [(i + 0.5) * spacing for i in range(i0, i1 + 1)]
+        points = [QPointF(x, (j + 0.5) * spacing) for j in range(j0, j1 + 1) for x in xs]
+        if points:
+            p.drawPoints(points)
+
+    # ================================================================== 尺寸與縮放
+    def update_extent(self, grow_only: bool = False) -> None:
+        z = self.zoom
+        max_x = max_y = 0.0
+        for w in self.notes.values():
+            if self._is_collapsed_hidden(w.note.id):
+                continue
+            max_x = max(max_x, w.note.x + w.note.width)
+            max_y = max(max_y, w.note.y + w.logical_h)
+        for g in self.groups.values():
+            r = g.logical_rect()
+            max_x = max(max_x, r.right())
+            max_y = max(max_y, r.bottom())
+        # 內容放得下就不出現捲軸；超出時才依內容放大
+        cw = math.ceil((max_x + EXTENT_MARGIN) * z)
+        ch = math.ceil((max_y + EXTENT_MARGIN) * z)
+        avail = self.view.maximumViewportSize()
+        sbw = self.view.verticalScrollBar().sizeHint().width()
+        sbh = self.view.horizontalScrollBar().sizeHint().height()
+        need_v = ch > avail.height()
+        need_h = cw > avail.width() - (sbw if need_v else 0)
+        need_v = ch > avail.height() - (sbh if need_h else 0)
+        width = max(cw, avail.width() - (sbw if need_v else 0))
+        height = max(ch, avail.height() - (sbh if need_h else 0))
+        if grow_only:
+            width = max(width, self.width())
+            height = max(height, self.height())
+        if (width, height) != (self.width(), self.height()):
+            self.resize(width, height)
+
+    def set_zoom(self, zoom: float) -> None:
+        zoom = max(ZOOM_MIN, min(ZOOM_MAX, zoom))
+        if abs(zoom - self.zoom) < 1e-6:
+            return
+        self.zoom = zoom
+        for g in self.groups.values():
+            g.set_zoom(zoom)
+        for w in self.notes.values():
+            w.set_zoom(zoom)
+        self.update_extent()
+        self.update()
+        self.zoom_changed.emit(zoom)
+
+    def to_logical(self, pos: QPointF | QPoint) -> QPointF:
+        return QPointF(pos.x() / self.zoom, pos.y() / self.zoom)
+
+    # ================================================================== 篩選與搜尋
+    def _passes_filter(self, w: NoteWidget) -> bool:
+        if self.filter_type != "all" and w.note.type != self.filter_type:
+            return False
+        return self.tag_filter is None or self.tag_filter in w.note.tag_list()
+
+    def _matches_search(self, w: NoteWidget) -> bool:
+        if not self.search_text:
+            return True
+        n = w.note
+        tags = " ".join("#" + t for t in n.tag_list())
+        hay = f"{n.title}\n{n.body}\n{tags}\n{n.ocr_text}".lower()
+        return all(term in hay for term in self.search_text.split())
+
+    def all_tags(self) -> list[tuple[str, int]]:
+        counts: dict[str, int] = {}
+        for w in self.notes.values():
+            for t in w.note.tag_list():
+                counts[t] = counts.get(t, 0) + 1
+        return sorted(counts.items(), key=lambda kv: (-kv[1], kv[0].lower()))
+
+    def set_tag_filter(self, tag: str | None) -> None:
+        self.tag_filter = tag or None
+        for w in self.notes.values():
+            self._apply_visibility(w)
+        hidden = {i for i in self.selection if self.notes[i].isHidden()}
+        if hidden:
+            self.set_selection(self.selection - hidden)
+        self.tag_filter_changed.emit(self.tag_filter)
+
+    def set_tags(self, ws: list[NoteWidget], tags: str) -> None:
+        from .storage import parse_tags
+        tags = parse_tags(tags)
+        for w in ws:
+            w.note.tags = tags
+            self.storage.update_note(w.note.id, tags=tags)
+            w.refresh()
+            self._apply_visibility(w)
+            self.after_note_resized(w)
+        self._emit_counts()
+
+    def add_tag(self, ws: list[NoteWidget], tag: str) -> None:
+        for w in ws:
+            tags = w.note.tag_list()
+            if tag not in tags:
+                self.set_tags([w], ",".join(tags + [tag]))
+
+    def _is_collapsed_hidden(self, note_id: int) -> bool:
+        return any(note_id in ids for ids in self._collapsed_hidden.values())
+
+    def _apply_visibility(self, w: NoteWidget) -> None:
+        w.setVisible(self._passes_filter(w) and not self._is_collapsed_hidden(w.note.id))
+        w.set_dimmed(not self._matches_search(w))
+
+    def set_filter(self, ftype: str) -> None:
+        if ftype not in FILTERS:
+            ftype = "all"
+        self.filter_type = ftype
+        for w in self.notes.values():
+            self._apply_visibility(w)
+        hidden = {i for i in self.selection if self.notes[i].isHidden()}
+        if hidden:
+            self.set_selection(self.selection - hidden)
+        self.filter_changed.emit(ftype)
+
+    def set_search(self, text: str) -> None:
+        self.search_text = text.strip().lower()
+        for w in self.notes.values():
+            w.set_dimmed(not self._matches_search(w))
+
+    def counts(self) -> dict[str, int]:
+        c = {"all": len(self.notes), "text": 0, "img": 0, "link": 0, "file": 0}
+        for w in self.notes.values():
+            c[w.note.type] = c.get(w.note.type, 0) + 1
+        return c
+
+    def _emit_counts(self) -> None:
+        self.counts_changed.emit(self.counts())
+        self.boards_changed.emit()
+        tags = self.all_tags()
+        self.tags_changed.emit(tags)
+        if self.tag_filter is not None and self.tag_filter not in {t for t, _ in tags}:
+            self.set_tag_filter(None)
+
+    # ================================================================== 選取
+    def set_selection(self, ids) -> None:
+        ids = {i for i in ids if i in self.notes}
+        old = self.selection
+        for i, w in self.notes.items():
+            w.set_selected(i in ids)
+        self.selection = ids
+        if getattr(self, "links", None):
+            for i in old ^ ids:          # 選取的便利貼，連線會加粗：只重畫有變的
+                self.link_layer.note_moved(i)
+        if ids:
+            self.select_group(None)
+
+    def select_group(self, gid: int | None) -> None:
+        self.selected_group = gid if gid in self.groups else None
+        for i, g in self.groups.items():
+            g.set_selected(i == self.selected_group)
+
+    def clear_selection(self) -> None:
+        self.set_selection(set())
+        self.select_group(None)
+
+    def select_all(self) -> None:
+        self.set_selection({i for i, w in self.notes.items() if not w.isHidden()})
+
+    def ensure_selected(self, w: NoteWidget) -> None:
+        if w.note.id not in self.selection:
+            self.set_selection({w.note.id})
+
+    def _targets(self, w: NoteWidget) -> list[NoteWidget]:
+        """右鍵動作的對象：若點的便利貼在多選內就套用到全部選取，否則只套用到它。"""
+        if w.note.id in self.selection and len(self.selection) > 1:
+            return [self.notes[i] for i in self.selection if i in self.notes]
+        return [w]
+
+    # ================================================================== 層級
+    def bring_to_front(self, w: NoteWidget) -> None:
+        others = [o.note.z for o in self.notes.values() if o is not w]
+        top = max(others, default=w.note.z - 1)
+        if w.note.z <= top:
+            w.note.z = top + 1
+            self.storage.set_z(w.note.id, w.note.z)
+        w.raise_()
+        self._raise_pinned()
+
+    def _raise_pinned(self) -> None:
+        for p in sorted((p for p in self.notes.values() if p.note.pinned), key=lambda p: (p.note.z, p.note.id)):
+            p.raise_()
+
+    def set_pinned(self, ws: list[NoteWidget], pinned: bool) -> None:
+        for w in ws:
+            w.note.pinned = int(pinned)
+            self.storage.update_note(w.note.id, pinned=int(pinned))
+            w.refresh()
+        self._raise_pinned()
+        if pinned:
+            self.message.emit(f"已釘選 {len(ws)} 張：不能拖曳，也不會被自動排列移動" if len(ws) > 1
+                              else "已釘選：不能拖曳，也不會被自動排列移動")
+        else:
+            self.message.emit("已取消釘選")
+
+    def send_to_back(self, w: NoteWidget) -> None:
+        others = [o.note.z for o in self.notes.values() if o is not w]
+        bottom = min(others, default=w.note.z + 1)
+        if w.note.z >= bottom:
+            w.note.z = bottom - 1
+            self.storage.set_z(w.note.id, w.note.z)
+        w.lower()
+        self._lower_groups()
+
+    # ================================================================== 便利貼拖曳
+    def note_press(self, w: NoteWidget, e) -> None:
+        self._finish_anim()
+        self.setFocus(Qt.FocusReason.MouseFocusReason)
+        if self.finish_link(w):
+            self._drag = None
+            return
+        nid = w.note.id
+        ctrl = bool(e.modifiers() & Qt.KeyboardModifier.ControlModifier)
+        collapse_to = None
+        if ctrl:
+            if nid in self.selection:
+                self.set_selection(self.selection - {nid})
+            else:
+                self.set_selection(self.selection | {nid})
+        elif nid not in self.selection:
+            self.set_selection({nid})
+        elif len(self.selection) > 1:
+            collapse_to = nid  # 放開時若沒有移動，就只選這一張
+        self.bring_to_front(w)
+        if nid not in self.selection:
+            self._drag = None
+            return
+        movable = {i for i in self.selection if not self.notes[i].note.pinned}
+        if w.note.pinned or not movable:
+            # 釘選的便利貼：只選取不移動，拖動時提示
+            self._drag = {"widget": w, "pinned": True, "warned": False,
+                          "start": QPointF(self.mapFromGlobal(e.globalPosition()))}
+            return
+        self._drag = {
+            "widget": w,
+            "start": QPointF(self.mapFromGlobal(e.globalPosition())),
+            "items": {i: (self.notes[i].note.x, self.notes[i].note.y) for i in movable},
+            "moved": False,
+            "collapse_to": collapse_to,
+            "src_groups": {g.group.id for i in movable
+                           if (g := self._group_at(self.notes[i].logical_rect().center())) is not None},
+            # 拖曳中即時讓位用：各群組原本的成員（不含拖曳中的）與範圍
+            "members": {gid: {w.note.id for w in self.group_members(g)} - movable
+                        for gid, g in self.groups.items() if not g.collapsed},
+            "bases": {gid: g.full_rect() for gid, g in self.groups.items() if not g.collapsed},
+            "touched": set(),
+            "preview_sig": None,
+        }
+
+    def note_drag_move(self, w: NoteWidget, e) -> None:
+        d = self._drag
+        if not d or d["widget"] is not w:
+            return
+        cur = QPointF(self.mapFromGlobal(e.globalPosition()))
+        delta = cur - d["start"]
+        if d.get("pinned"):
+            if not d["warned"] and delta.manhattanLength() >= QApplication.startDragDistance() * 3:
+                d["warned"] = True
+                self.message.emit("這張便利貼已釘選，無法移動（點右上角圖釘可取消）")
+            return
+        if not d["moved"]:
+            if delta.manhattanLength() < QApplication.startDragDistance():
+                return
+            d["moved"] = True
+            w.setCursor(Qt.CursorShape.ClosedHandCursor)
+            for i in d["items"]:
+                self.notes[i].set_dragging(True)
+        dx = delta.x() / self.zoom
+        dy = delta.y() / self.zoom
+        # 位置不可小於 (0, 0)
+        dx = max(dx, -min(x for x, _ in d["items"].values()))
+        dy = max(dy, -min(y for _, y in d["items"].values()))
+        for i, (x0, y0) in d["items"].items():
+            nw = self.notes.get(i)
+            if nw is None:
+                continue
+            nw.note.x = x0 + dx
+            nw.note.y = y0 + dy
+            nw.apply_position()
+        # 拖到群組上方時，群組框高亮
+        center = w.logical_rect().center()
+        target = self._group_at(center)
+        for g in self.groups.values():
+            g.set_highlight(g is target)
+        # 拖到另一張（不在群組內的）便利貼上：提示放開即可建立群組
+        merge = None
+        if target is None:
+            cands = [o for o in self.notes.values()
+                     if o.note.id not in d["items"] and not o.isHidden() and not o.note.pinned
+                     and o.logical_rect().contains(center)
+                     and self._group_at(o.logical_rect().center()) is None]
+            merge = max(cands, key=lambda o: (o.note.z, o.note.id)) if cands else None
+        old = d.get("merge")
+        if old is not merge:
+            if old is not None:
+                old.set_merge_target(False)
+            if merge is not None:
+                merge.set_merge_target(True)
+            d["merge"] = merge
+        self._show_merge_hint(cur if merge is not None else None, len(d["items"]) + 1)
+        self._preview_layout(d, target if target is not None and not target.collapsed else None)
+        self.update_extent(grow_only=True)
+        self.edge_scroll(e.globalPosition(),
+                         lambda g, d=d: self._drag is d and self.note_drag_move(w, _PosEvent(g, self)) is None)
+
+    def note_release(self, w: NoteWidget, e) -> None:
+        self.stop_edge_scroll()
+        d, self._drag = self._drag, None
+        w.setCursor(Qt.CursorShape.OpenHandCursor)
+        for g in self.groups.values():
+            g.set_highlight(False)
+        self._show_merge_hint(None)
+        if not d or d.get("pinned"):
+            return
+        if d["moved"]:
+            self._persist_preview(d)
+        src_gs = [self.groups[gid] for gid in d.get("touched", ())
+                  if gid in self.groups and not self.groups[gid].collapsed]
+        merge = d.get("merge")
+        if merge is not None:
+            merge.set_merge_target(False)
+            if d["moved"] and merge.note.id in self.notes:
+                self._merge_into_group(d, merge)
+                if src_gs:
+                    self.relayout_groups(src_gs, members={g.group.id: d["members"].get(g.group.id, set())
+                                                          for g in src_gs})
+                return
+        if d["moved"]:
+            target = self._group_at(w.logical_rect().center())
+            if target is not None and target.collapsed:
+                self._add_to_collapsed(target, [self.notes[i] for i in d["items"] if i in self.notes])
+                if src_gs:
+                    self.relayout_groups(src_gs, members={g.group.id: d["members"].get(g.group.id, set())
+                                                          for g in src_gs})
+                return
+            items = []
+            for i in d["items"]:
+                nw = self.notes.get(i)
+                if nw is not None:
+                    nw.set_dragging(False)
+                    items.append((i, nw.note.x, nw.note.y))
+            self.storage.update_positions(items)   # 放開時寫入一次
+            affected = set(d.get("src_groups", set())) | set(d.get("touched", set()))
+            members = {gid: set(ids) for gid, ids in d.get("members", {}).items()}
+            loose = []
+            for i in d["items"]:
+                nw = self.notes.get(i)
+                if nw is None:
+                    continue
+                tg = self._group_at(nw.logical_rect().center())
+                if tg is None:
+                    loose.append(("n", i))
+                else:
+                    affected.add(tg.group.id)
+                    members.setdefault(tg.group.id, set()).add(i)
+            gs = [self.groups[gid] for gid in affected
+                  if gid in self.groups and not self.groups[gid].collapsed]
+            self.relayout_groups(gs, dropped=set(d["items"]), last=loose,
+                                 members={g.group.id: members.get(g.group.id, set()) for g in gs},
+                                 bases=d.get("bases"))
+        elif d["collapse_to"] is not None:
+            self.set_selection({d["collapse_to"]})
+
+    def _preview_layout(self, d: dict, target: GroupWidget | None) -> None:
+        """拖曳中：來源與目標群組裡的其他便利貼即時讓出位置（只改畫面，放開時才存檔）。"""
+        gids = set(d["src_groups"]) | ({target.group.id} if target is not None else set())
+        gids = {gid for gid in gids | d["touched"] if gid in d["bases"] and gid in self.groups}
+        dragged = [self.notes[i] for i in d["items"] if i in self.notes]
+        dragged_ids = {w.note.id for w in dragged}
+        note_pos, group_rects = {}, {}
+        for gid in gids:
+            g = self.groups[gid]
+            ws = [self.notes[i] for i in d["members"].get(gid, ()) if i in self.notes]
+            if target is g:
+                ws += dragged
+            if not ws:
+                group_rects[gid] = d["bases"][gid]
+                continue
+            rect, pos = self._plan_group_layout(g, ws, None, dragged_ids, d["bases"][gid])
+            group_rects[gid] = rect
+            note_pos.update({i: p for i, p in pos.items() if i not in dragged_ids})
+        sig = (tuple(sorted((i, round(x), round(y)) for i, (x, y) in note_pos.items())),
+               tuple(sorted((gid, round(r.width()), round(r.height())) for gid, r in group_rects.items())))
+        if sig == d["preview_sig"]:
+            return
+        d["preview_sig"] = sig
+        d["touched"] |= gids
+        self._finish_anim()
+        self._apply_plan(note_pos, group_rects, persist=False)
+        for w in dragged:
+            w.raise_()
+
+    def _persist_preview(self, d: dict) -> None:
+        """把拖曳中預覽改動過的群組與成員目前的位置寫入資料庫。"""
+        self._finish_anim()
+        items = []
+        for gid in d.get("touched", ()):
+            g = self.groups.get(gid)
+            if g is None:
+                continue
+            gr = g.group
+            self.storage.update_group(gid, x=gr.x, y=gr.y, width=gr.width, height=gr.height)
+            for i in d["members"].get(gid, ()):
+                w = self.notes.get(i)
+                if w is not None:
+                    items.append((i, w.note.x, w.note.y))
+        if items:
+            self.storage.update_positions(items)
+
+    def _show_merge_hint(self, cur: QPointF | None, count: int = 2, text: str | None = None) -> None:
+        if cur is None:
+            if self._merge_hint is not None:
+                self._merge_hint.hide()
+            return
+        if self._merge_hint is None:
+            self._merge_hint = QLabel(self)
+            self._merge_hint.setObjectName("mergeHint")
+            self._merge_hint.setStyleSheet(
+                f"background:{theme.hx('#E8C547')}; color:#1A1A1A; border-radius:10px;"
+                "padding:4px 10px; font-size:12px; font-weight:600;")
+            self._merge_hint.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        self._merge_hint.setText(text or f"放開以建立群組（{count} 張）")
+        self._merge_hint.adjustSize()
+        self._merge_hint.move(int(cur.x()) + 18, int(cur.y()) + 18)
+        self._merge_hint.show()
+        self._merge_hint.raise_()
+
+    def _merge_into_group(self, d: dict, target: NoteWidget) -> None:
+        """把拖曳中的便利貼和目標便利貼放進一個新群組。"""
+        snapshot = self._snapshot()
+        for i, pos in d["items"].items():
+            snapshot["notes"][i] = pos            # 復原時回到拖曳前的位置
+        dragged = [self.notes[i] for i in d["items"] if i in self.notes]
+        for nw in dragged:
+            nw.set_dragging(False)
+        members = [target] + sorted(dragged, key=lambda w: (w.note.y, w.note.x))
+        tr = target.logical_rect()
+        gx = max(0.0, tr.x() - GROUP_PAD)
+        # 群組標題列不要落在左上角浮動篩選列底下
+        gy = max(GROUP_TOP_MIN, tr.y() - GROUP_HEADER - GROUP_PAD / 2)
+        name = self._next_group_name()
+        g = self._create_group(name, target.note.color, gx, gy, GROUP_MIN_W, GROUP_MIN_H)
+        cols = 2 if len(members) <= 4 else 3
+        self._layout_into(g, members, cols)
+        self._commit_layout(snapshot, [g.group.id], f"已建立群組「{name}」")
+        self.settle(first=[("g", g.group.id)])
+        self.set_selection(set())
+        self.select_group(g.group.id)
+
+    # ---------------------------------------------------------------- 自動排列與防重疊
+    def _plan_group_layout(self, g: GroupWidget, ws: list[NoteWidget], cols: int | None = None,
+                           dropped=(), base: QRectF | None = None) -> tuple[QRectF, dict]:
+        """依便利貼所在的欄位排進群組（欄內由上到下），回傳 (群組範圍, {id: (x, y)})。"""
+        base = QRectF(base) if base is not None else g.full_rect()
+        x0 = base.x() + GROUP_PAD
+        half = ARRANGE_GAP / 2
+        # 欄位依「原本就在群組裡」的便利貼實際位置分出來；每欄寬度取該欄最寬的便利貼，
+        # 這樣放進較寬的便利貼（調寬的圖片等）只會讓自己那欄變寬，不會把其他欄擠成一欄。
+        clusters: list[dict] = []           # {"left", "right", "minw", "ws"}
+        for w in sorted((w for w in ws if w.note.id not in dropped), key=lambda w: w.note.x):
+            r = w.logical_rect()
+            cl = clusters[-1] if clusters else None
+            if cl is not None and r.left() < cl["left"] + min(cl["minw"], r.width()) / 2:
+                cl["right"] = max(cl["right"], r.right())
+                cl["minw"] = min(cl["minw"], r.width())
+                cl["ws"].append(w)
+            else:
+                clusters.append({"left": r.left(), "right": r.right(), "minw": r.width(), "ws": [w]})
+        new_left: list[NoteWidget] = []
+        new_right: list[NoteWidget] = []
+        for w in ws:
+            if w.note.id not in dropped:
+                continue
+            r = w.logical_rect()
+            cx = r.center().x()
+            if r.right() - base.right() > r.width() * 0.25 or not clusters:
+                new_right.append(w)         # 明顯超出右邊（或群組是空的）：新增一欄
+            elif base.left() - r.left() > r.width() * 0.25:
+                new_left.append(w)          # 明顯超出左邊：放到最左邊新的一欄
+            elif cx > clusters[-1]["right"] + half:
+                new_right.append(w)         # 放在最後一欄右邊的空白處：新增一欄
+            else:
+                hit = [cl for cl in clusters if cl["left"] - half <= cx <= cl["right"] + half]
+                cl = hit[0] if hit else min(
+                    clusters, key=lambda cl: abs(cx - (cl["left"] + cl["right"]) / 2))
+                cl["ws"].append(w)
+        columns = ([new_left] if new_left else []) + [cl["ws"] for cl in clusters] \
+            + ([new_right] if new_right else [])
+        pos = {}
+        top = base.y() + GROUP_HEADER + GROUP_PAD / 2
+        bottom = top
+        x = x0
+        for col in columns:
+            y = top
+            for w in sorted(col, key=lambda w: (w.logical_rect().center().y(), w.note.x)):
+                pos[w.note.id] = (x, y)
+                y += w.logical_h + ARRANGE_GAP
+            bottom = max(bottom, y - ARRANGE_GAP)
+            x += max(w.note.width for w in col) + ARRANGE_GAP
+        rect = QRectF(base.x(), base.y(), max(GROUP_MIN_W, x - ARRANGE_GAP + GROUP_PAD - base.x()),
+                      max(GROUP_MIN_H, bottom - base.y() + GROUP_PAD))
+        return rect, pos
+
+    def relayout_groups(self, gs: list[GroupWidget], dropped=(), cols: int | None = None,
+                        last=(), members: dict | None = None, bases: dict | None = None) -> None:
+        """重新排列群組內的便利貼、群組縮放到剛好大小，再讓整個面板互不重疊。"""
+        self._finish_anim()
+        given = members or {}
+        members, group_rects, note_pos = {}, {}, {}
+        for g in gs:
+            if g.collapsed:
+                continue
+            gid = g.group.id
+            if gid in given:
+                ws = [self.notes[i] for i in given[gid] if i in self.notes]
+            else:
+                ws = self.group_members(g)
+            members[gid] = {w.note.id for w in ws}
+            if ws:
+                rect, pos = self._plan_group_layout(g, ws, cols, dropped, (bases or {}).get(gid))
+                group_rects[gid] = rect
+                note_pos.update(pos)
+        self.settle(first=[("g", g.group.id) for g in gs], last=last,
+                    members=members, group_rects=group_rects, note_pos=note_pos)
+
+    def toggle_preview(self, ws: list[NoteWidget], hide: bool | None = None) -> None:
+        """收起／顯示圖片（與網址）便利貼的預覽圖，並重新排列受影響的群組。"""
+        ws = [w for w in ws if w.has_preview()]
+        if not ws:
+            return
+        if hide is None:
+            hide = not all(w.preview_hidden() for w in ws)
+        self._finish_anim()
+        gs: dict[int, GroupWidget] = {}
+        free = []
+        fetch = []
+        for w in ws:
+            w.note.hide_preview = int(hide)
+            self.storage.update_note(w.note.id, hide_preview=int(hide))
+            if not hide and w.note.type == "link" and not w.note.image_path:
+                fetch.append(w.note.id)     # 還沒有預覽圖：去抓
+            w.refresh()
+            if self._is_collapsed_hidden(w.note.id):
+                continue
+            g = self._group_at(w.logical_rect().center())
+            if g is None:
+                free.append(("n", w.note.id))
+            elif not g.collapsed:
+                gs[g.group.id] = g
+        if gs:
+            self.relayout_groups(list(gs.values()))
+        if free:
+            self.settle(first=free)
+        self.update_extent()
+        if fetch:
+            self.message.emit("正在抓取預覽…")
+            for nid in fetch:
+                self.request_preview(nid, notify=len(fetch) == 1)
+
+    def after_note_resized(self, w: NoteWidget) -> None:
+        """便利貼高度改變（預覽圖載入、編輯）後重新排列。"""
+        if w.note.id not in self.notes or self._is_collapsed_hidden(w.note.id):
+            return
+        g = self._group_at(w.logical_rect().center())
+        if g is None:
+            self.settle(first=[("n", w.note.id)])
+        elif not g.collapsed:
+            self.relayout_groups([g])
+
+    @staticmethod
+    def _free_spot(r: QRectF, placed: list[QRectF]) -> QPointF:
+        """找離 r 最近、不與 placed 重疊（保留間距）的位置。"""
+        gap = ARRANGE_GAP
+        w, h = r.width(), r.height()
+        xs, ys = {r.x()}, {r.y()}
+        for p in placed:
+            xs.update((p.right() + gap, p.left() - gap - w))
+            ys.update((p.bottom() + gap, p.top() - gap - h))
+        cands = sorted(((x - r.x()) ** 2 + (y - r.y()) ** 2, x, y)
+                       for x in xs for y in ys if x >= 0 and y >= 0)
+        pad = gap - 0.5
+        for _, x, y in cands:
+            q = QRectF(x, y, w, h).adjusted(-pad, -pad, pad, pad)
+            if not any(q.intersects(p) for p in placed):
+                return QPointF(x, y)
+        return QPointF(max(p.right() for p in placed) + gap, r.y())
+
+    def settle(self, first=(), last=(), members=None, group_rects=None, note_pos=None) -> None:
+        """讓群組與（不在群組內的）便利貼互不重疊。
+        first：先放、位置不動；其他依位置由上到下放；last：最後放（例如剛拖放的）。"""
+        self._finish_anim()
+        members = {k: set(v) for k, v in (members or {}).items()}
+        group_rects = dict(group_rects or {})
+        note_pos = dict(note_pos or {})
+        claimed = set().union(*members.values()) if members else set()
+        for gid, g in self.groups.items():
+            if gid not in members:
+                members[gid] = {w.note.id for w in self.group_members(g)} - claimed
+        owned = set().union(*members.values()) if members else set()
+        free = [i for i in self.notes if i not in owned and not self._is_collapsed_hidden(i)]
+
+        def full(gid):
+            return QRectF(group_rects.get(gid, self.groups[gid].full_rect()))
+
+        def rect_of(key):
+            kind, i = key
+            if kind == "g":
+                g = self.groups[i]
+                r = full(i)
+                return QRectF(r.x(), r.y(), r.width(), g.visual_height() if g.collapsed else r.height())
+            w = self.notes[i]
+            x, y = note_pos.get(i, (w.note.x, w.note.y))
+            return QRectF(x, y, w.note.width, w.logical_h)
+
+        def shift(key, dx, dy):
+            kind, i = key
+            ids = [i] if kind == "n" else list(members.get(i, ()))
+            if kind == "g":
+                group_rects[i] = full(i).translated(dx, dy)
+            for m in ids:
+                w = self.notes.get(m)
+                if w is not None:
+                    x, y = note_pos.get(m, (w.note.x, w.note.y))
+                    note_pos[m] = (x + dx, y + dy)
+
+        units = [("g", gid) for gid in self.groups] + [("n", i) for i in free]
+        exists = set(units)
+        pinned = [("n", i) for i in free if self.notes[i].note.pinned]
+        pinned_set = set(pinned)
+        head = pinned + [k for k in dict.fromkeys(first) if k in exists and k not in pinned_set]
+        tail = [k for k in dict.fromkeys(last) if k in exists and k not in head]
+        fixed = set(head) | set(tail)
+        middle = sorted((k for k in units if k not in fixed),
+                        key=lambda k: (rect_of(k).y(), rect_of(k).x()))
+        placed: list[QRectF] = []
+        for k in head + middle + tail:
+            r = rect_of(k)
+            if k in pinned_set:          # 釘選：固定不動，其他東西讓開
+                placed.append(r)
+                continue
+            inner = r.adjusted(1, 1, -1, -1)
+            if any(inner.intersects(p) for p in placed):
+                spot = self._free_spot(r, placed)
+                shift(k, spot.x() - r.x(), spot.y() - r.y())
+                r = rect_of(k)
+            placed.append(r)
+        self._apply_plan(note_pos, group_rects)
+
+    def _apply_plan(self, note_pos: dict, group_rects: dict, persist: bool = True) -> None:
+        notes = {}
+        for i, (x, y) in note_pos.items():
+            w = self.notes.get(i)
+            if w is not None and (abs(w.note.x - x) > 0.5 or abs(w.note.y - y) > 0.5):
+                notes[i] = ((w.note.x, w.note.y), (x, y))
+        groups = {}
+        for gid, r in group_rects.items():
+            g = self.groups.get(gid)
+            if g is None:
+                continue
+            cur = g.full_rect()
+            if any(abs(a - b) > 0.5 for a, b in ((cur.x(), r.x()), (cur.y(), r.y()),
+                                                  (cur.width(), r.width()), (cur.height(), r.height()))):
+                groups[gid] = (cur, QRectF(r))
+        if persist:
+            if notes:
+                self.storage.update_positions([(i, *b) for i, (_, b) in notes.items()])
+            for gid, (_, r) in groups.items():
+                self.storage.update_group(gid, x=r.x(), y=r.y(), width=r.width(), height=r.height())
+        if not notes and not groups:
+            if persist:
+                self.refresh_group_counts()
+                self.update_extent()
+            return
+        self._anim_plan = (notes, groups)
+        self._anim.stop()
+        self._anim.start()
+
+    def _on_plan_anim(self, t) -> None:
+        if self._anim_plan is None:
+            return
+        t = float(t)
+        notes, groups = self._anim_plan
+        for i, ((x0, y0), (x1, y1)) in notes.items():
+            w = self.notes.get(i)
+            if w is not None:
+                w.note.x = x0 + (x1 - x0) * t
+                w.note.y = y0 + (y1 - y0) * t
+                w.apply_position()
+        for gid, (a, b) in groups.items():
+            g = self.groups.get(gid)
+            if g is not None:
+                gr = g.group
+                gr.x = a.x() + (b.x() - a.x()) * t
+                gr.y = a.y() + (b.y() - a.y()) * t
+                gr.width = a.width() + (b.width() - a.width()) * t
+                gr.height = a.height() + (b.height() - a.height()) * t
+                g.apply_geometry()
+                g.update()
+
+    def _finish_anim(self) -> None:
+        """立即完成進行中的排列動畫（資料庫早已是最終值）。"""
+        if self._anim_plan is None:
+            return
+        self._anim.stop()
+        self._on_plan_anim(1.0)
+        self._anim_plan = None
+        self.refresh_group_counts()
+        self.update_extent()
+
+    def _next_group_name(self) -> str:
+        names = {g.group.name for g in self.groups.values()}
+        n = 1
+        while f"群組 {n}" in names:
+            n += 1
+        return f"群組 {n}"
+
+    # ================================================================== 群組
+    def _group_at(self, point: QPointF) -> GroupWidget | None:
+        hits = [g for g in self.groups.values() if g.logical_rect().contains(point)]
+        return max(hits, key=lambda g: (g.group.z, g.group.id)) if hits else None
+
+    def group_members(self, g: GroupWidget) -> list[NoteWidget]:
+        """中心點落在群組內、且最上層群組就是它的便利貼（收合時為隱藏中的便利貼）。"""
+        if g.collapsed:
+            return [self.notes[i] for i in self._collapsed_hidden.get(g.group.id, ()) if i in self.notes]
+        return [w for w in self.notes.values()
+                if not self._is_collapsed_hidden(w.note.id)
+                and self._group_at(w.logical_rect().center()) is g]
+
+    def refresh_group_counts(self) -> None:
+        counts = {gid: 0 for gid in self.groups}
+        for w in self.notes.values():
+            if self._is_collapsed_hidden(w.note.id):
+                continue
+            g = self._group_at(w.logical_rect().center())
+            if g is not None:
+                counts[g.group.id] += 1
+        for gid, ids in self._collapsed_hidden.items():
+            if gid in counts:
+                counts[gid] = len([i for i in ids if i in self.notes])
+        for gid, g in self.groups.items():
+            g.set_count(counts[gid])
+
+    # ---------------------------------------------------------------- 收合
+    def _hide_collapsed_members(self, g: GroupWidget) -> None:
+        """依完整範圍找出成員並隱藏（載入或復原時使用）。"""
+        full = g.full_rect()
+        ids = set()
+        for w in self.notes.values():
+            c = w.logical_rect().center()
+            if not full.contains(c) or self._is_collapsed_hidden(w.note.id):
+                continue
+            tops = [o for o in self.groups.values() if o.full_rect().contains(c)]
+            if max(tops, key=lambda o: (o.group.z, o.group.id)) is g:
+                ids.add(w.note.id)
+        self._collapsed_hidden[g.group.id] = ids
+        for i in ids:
+            self.notes[i].hide()
+        self.set_selection(self.selection - ids)
+
+    def _release_collapsed(self, gid: int) -> None:
+        """把因收合而隱藏的便利貼重新顯示。"""
+        for i in self._collapsed_hidden.pop(gid, set()):
+            w = self.notes.get(i)
+            if w is not None:
+                self._apply_visibility(w)
+
+    def toggle_group(self, g: GroupWidget) -> None:
+        if g.collapsed:
+            self.expand_group(g)
+        else:
+            self.collapse_group(g)
+
+    def collapse_group(self, g: GroupWidget) -> None:
+        if g.collapsed:
+            return
+        members = self.group_members(g)
+        g.group.collapsed = 1
+        self.storage.update_group(g.group.id, collapsed=1)
+        ids = {w.note.id for w in members}
+        self._collapsed_hidden[g.group.id] = ids
+        for w in members:
+            w.hide()
+        self.set_selection(self.selection - ids)
+        g.apply_geometry()
+        g.update()
+        self.refresh_group_counts()
+        self.update_extent()
+
+    def expand_group(self, g: GroupWidget) -> None:
+        if not g.collapsed:
+            return
+        g.group.collapsed = 0
+        self.storage.update_group(g.group.id, collapsed=0)
+        g.apply_geometry()
+        self._release_collapsed(g.group.id)
+        self._restack()
+        g.update()
+        self.settle(first=[("g", g.group.id)])
+
+    def _add_to_collapsed(self, g: GroupWidget, ws: list[NoteWidget]) -> None:
+        """便利貼拖到收合群組的標題列上：放進群組並隱藏。"""
+        full = g.full_rect()
+        bottom = max((self.notes[i].logical_rect().bottom()
+                      for i in self._collapsed_hidden.get(g.group.id, ()) if i in self.notes),
+                     default=full.top() + GROUP_HEADER - ARRANGE_GAP)
+        x = full.left() + GROUP_PAD
+        y = bottom + ARRANGE_GAP
+        for w in ws:
+            w.set_dragging(False)
+            w.note.x, w.note.y = x, y
+            w.apply_geometry()
+            y += w.logical_h + ARRANGE_GAP
+        g.group.height = max(g.group.height, y - full.top() - ARRANGE_GAP + GROUP_PAD)
+        g.group.width = max(g.group.width, max(w.note.width for w in ws) + 2 * GROUP_PAD)
+        self.storage.update_group(g.group.id, height=g.group.height, width=g.group.width)
+        self.storage.update_positions([(w.note.id, w.note.x, w.note.y) for w in ws])
+        ids = {w.note.id for w in ws}
+        self._collapsed_hidden.setdefault(g.group.id, set()).update(ids)
+        for w in ws:
+            w.hide()
+        self.set_selection(self.selection - ids)
+        g.apply_geometry()
+        self.refresh_group_counts()
+        self.update_extent()
+        self.message.emit(f"已放進群組「{g.group.name}」")
+
+    def group_press(self, g: GroupWidget, e, area: str) -> None:
+        self._finish_anim()
+        self.setFocus(Qt.FocusReason.MouseFocusReason)
+        self.set_selection(set())
+        self.select_group(g.group.id)
+        members = self.group_members(g) if area == "header" else []
+        self._gdrag = {
+            "widget": g,
+            "mode": "move" if area == "header" else "resize",
+            "start": QPointF(self.mapFromGlobal(e.globalPosition())),
+            "rect": (g.group.x, g.group.y, g.group.width, g.group.height),
+            "items": {w.note.id: (w.note.x, w.note.y) for w in members},
+            "moved": False,
+            "all_members": {gid: {w.note.id for w in self.group_members(o)}
+                            for gid, o in self.groups.items()} if area == "header" else {},
+            "swap": None,
+            "snapshot": self._snapshot() if area == "header" else None,
+        }
+        if area == "header":     # 拖曳中的群組框顯示在其他群組上方
+            for o in self.groups.values():
+                if o is not g:
+                    o.lower()
+
+    def group_drag_move(self, g: GroupWidget, e) -> None:
+        d = self._gdrag
+        if not d or d["widget"] is not g:
+            return
+        cur = QPointF(self.mapFromGlobal(e.globalPosition()))
+        delta = cur - d["start"]
+        if not d["moved"] and delta.manhattanLength() < QApplication.startDragDistance():
+            return
+        d["moved"] = True
+        if d["mode"] == "move":
+            g.set_lifted(True, d["items"])      # 整組微微傾斜，和拖曳便利貼一致
+        dx = delta.x() / self.zoom
+        dy = delta.y() / self.zoom
+        x0, y0, w0, h0 = d["rect"]
+        if d["mode"] == "resize":
+            g.group.width = max(GROUP_MIN_W, w0 + dx)
+            g.group.height = max(GROUP_MIN_H, h0 + dy)
+            g.apply_geometry()
+        else:
+            dx = max(dx, -min([x0] + [x for x, _ in d["items"].values()]))
+            dy = max(dy, -min([y0] + [y for _, y in d["items"].values()]))
+            g.group.x, g.group.y = x0 + dx, y0 + dy
+            g.apply_geometry()
+            for i, (nx, ny) in d["items"].items():
+                nw = self.notes.get(i)
+                if nw is not None:
+                    nw.note.x, nw.note.y = nx + dx, ny + dy
+                    nw.apply_position()
+            p = self.to_logical(cur)
+            hits = [o for o in self.groups.values() if o is not g and o.logical_rect().contains(p)]
+            swap = max(hits, key=lambda o: (o.group.z, o.group.id)) if hits else None
+            if swap is not d["swap"]:
+                if d["swap"] is not None:
+                    d["swap"].set_highlight(False)
+                if swap is not None:
+                    swap.set_highlight(True)
+                d["swap"] = swap
+            self._show_merge_hint(cur if swap is not None else None,
+                                  text=f"放開以和「{swap.group.name}」交換位置" if swap is not None else None)
+        self.update_extent(grow_only=True)
+        self.edge_scroll(e.globalPosition(),
+                         lambda gp, d=d: self._gdrag is d and self.group_drag_move(g, _PosEvent(gp, self)) is None)
+
+    def group_release(self, g: GroupWidget, e) -> None:
+        self.stop_edge_scroll()
+        g.set_lifted(False)
+        d, self._gdrag = self._gdrag, None
+        self._lower_groups()
+        if d and d.get("swap") is not None:
+            d["swap"].set_highlight(False)
+            self._show_merge_hint(None)
+        if not d or not d["moved"]:
+            return
+        if d.get("swap") is not None and d["swap"].group.id in self.groups:
+            self._swap_groups(g, d["swap"], d)
+            return
+        gr = g.group
+        self.storage.update_group(gr.id, x=gr.x, y=gr.y, width=gr.width, height=gr.height)
+        if d["items"]:
+            self.storage.update_positions(
+                [(i, self.notes[i].note.x, self.notes[i].note.y) for i in d["items"] if i in self.notes])
+        if d["mode"] == "resize" and not g.collapsed:
+            self.relayout_groups([g])          # 依新的寬度重新分欄
+        else:
+            self.settle(last=[("g", gr.id)], members={gr.id: set(d["items"])})
+
+    def _swap_groups(self, g: GroupWidget, other: GroupWidget, d: dict) -> None:
+        """拖曳中的群組 g 與 other 交換位置（各自的便利貼一起移動）。"""
+        x0, y0 = d["rect"][0], d["rect"][1]            # g 拖曳前的位置
+        gr = g.group
+        self.storage.update_group(gr.id, x=gr.x, y=gr.y)
+        self.storage.update_positions([(i, self.notes[i].note.x, self.notes[i].note.y)
+                                       for i in d["items"] if i in self.notes])
+        members = {gid: set(ids) for gid, ids in d["all_members"].items()}
+        members[g.group.id] = set(d["items"])
+        gid, oid = g.group.id, other.group.id
+        members[oid] = members.get(oid, set()) - members[gid]
+        note_pos = {}
+        group_rects = {}
+
+        def move(gw, ids, nx, ny):
+            r = gw.full_rect()
+            dx, dy = nx - r.x(), ny - r.y()
+            group_rects[gw.group.id] = r.translated(dx, dy)
+            for i in ids:
+                w = self.notes.get(i)
+                if w is not None:
+                    note_pos[i] = (w.note.x + dx, w.note.y + dy)
+
+        tx, ty = other.group.x, other.group.y
+        move(g, members[gid], tx, ty)
+        move(other, members[oid], x0, y0)
+        self.settle(first=[("g", gid), ("g", oid)], members=members,
+                    group_rects=group_rects, note_pos=note_pos)
+        if d.get("snapshot"):
+            self._undo.append({"kind": "arrange", "snapshot": d["snapshot"], "created": [],
+                               "text": "已復原交換前的位置"})
+        self.undoable.emit(f"已交換「{g.group.name}」與「{other.group.name}」的位置")
+
+    def new_group(self) -> None:
+        """有選取便利貼時，建立剛好框住它們的群組；否則在畫面中央建立空群組。"""
+        sel = [self.notes[i] for i in self.selection if i in self.notes]
+        if sel:
+            rects = [w.logical_rect() for w in sel]
+            left = min(r.left() for r in rects) - GROUP_PAD
+            top = min(r.top() for r in rects) - GROUP_HEADER - GROUP_PAD / 2
+            right = max(r.right() for r in rects) + GROUP_PAD
+            bottom = max(r.bottom() for r in rects) + GROUP_PAD
+            if left < 0 or top < 0:   # 太靠近左上角時，連同便利貼一起往右下移
+                sx, sy = max(0.0, -left), max(0.0, -top)
+                for w in sel:
+                    w.note.x += sx
+                    w.note.y += sy
+                    w.apply_geometry()
+                self.storage.update_positions([(w.note.id, w.note.x, w.note.y) for w in sel])
+                left, top, right, bottom = left + sx, top + sy, right + sx, bottom + sy
+            rect = (left, top, max(GROUP_MIN_W, right - left), max(GROUP_MIN_H, bottom - top))
+        else:
+            c = self.view.visible_logical_center()
+            rect = (max(0.0, c.x() - 260), max(0.0, c.y() - 180), 520.0, 360.0)
+        n = len(self.groups) + 1
+        dlg = GroupEditor(self.window(), self._next_group_name(), "yellow", new=True)
+        if dlg.exec() != QDialog.DialogCode.Accepted:
+            return
+        name, color = dlg.result_values()
+        g = self._create_group(name, color, *rect)
+        self.select_group(g.group.id)
+        self._undo.append({"kind": "create_group", "groups": [g.group.id]})
+        self.settle(first=[("g", g.group.id)])
+
+    def _create_group(self, name, color, x, y, w, h, kind="custom") -> GroupWidget:
+        group = self.storage.add_group(name=name, color=color, x=x, y=y, width=w, height=h, kind=kind)
+        g = self._make_group(group)
+        self._lower_groups()
+        return g
+
+    def edit_group(self, g: GroupWidget) -> None:
+        dlg = GroupEditor(self.window(), g.group.name, g.group.color, new=False)
+        if dlg.exec() != QDialog.DialogCode.Accepted:
+            return
+        name, color = dlg.result_values()
+        g.group.name, g.group.color = name, color
+        self.storage.update_group(g.group.id, name=name, color=color)
+        g.update()
+
+    def rename_group(self, g: GroupWidget, name: str) -> None:
+        name = name.strip()
+        if not name or name == g.group.name:
+            return
+        g.group.name = name
+        self.storage.update_group(g.group.id, name=name)
+        g.update()
+
+    def remove_group(self, g: GroupWidget, with_notes: bool = False) -> None:
+        note_ids = [w.note.id for w in self.group_members(g)] if with_notes else []
+        gid = g.group.id
+        self._release_collapsed(gid)
+        self.storage.set_group_deleted([gid], True)
+        self.groups.pop(gid, None)
+        g.hide()
+        g.deleteLater()
+        if self.selected_group == gid:
+            self.selected_group = None
+        if note_ids:
+            self._remove_note_widgets(note_ids)
+        self._undo.append({"kind": "delete", "notes": note_ids, "groups": [gid]})
+        self.refresh_group_counts()
+        self.update_extent()
+        self._emit_counts()
+        name = g.group.name or "未命名群組"
+        extra = f"與 {len(note_ids)} 張便利貼" if note_ids else ""
+        self.undoable.emit(f"已刪除群組「{name}」{extra}")
+
+    # ---------------------------------------------------------------- 自動整理
+    def _snapshot(self) -> dict:
+        return {
+            "notes": {i: (w.note.x, w.note.y) for i, w in self.notes.items()},
+            "group_rects": {i: (g.group.x, g.group.y, g.group.width, g.group.height)
+                            for i, g in self.groups.items()},
+        }
+
+    @staticmethod
+    def _masonry(ws: list[NoteWidget], cols: int, col_w: float, gap: float):
+        heights = [0.0] * cols
+        pos = {}
+        for w in ws:
+            c = heights.index(min(heights))
+            pos[w.note.id] = (c * (col_w + gap), heights[c])
+            heights[c] += w.logical_h + gap
+        return pos, (max(heights) - gap) if ws else 0.0
+
+    def _layout_into(self, g: GroupWidget, ws: list[NoteWidget], cols: int) -> None:
+        """把便利貼以瀑布流排進群組，並調整群組大小。"""
+        col_w = max((w.note.width for w in ws), default=240.0)
+        pos, height = self._masonry(ws, cols, col_w, ARRANGE_GAP)
+        gr = g.group
+        gr.width = max(GROUP_MIN_W, GROUP_PAD * 2 + cols * col_w + (cols - 1) * ARRANGE_GAP)
+        gr.height = max(GROUP_MIN_H, GROUP_HEADER + GROUP_PAD / 2 + height + GROUP_PAD)
+        g.apply_geometry()
+        for w in ws:
+            px, py = pos[w.note.id]
+            w.note.x = gr.x + GROUP_PAD + px
+            w.note.y = gr.y + GROUP_HEADER + GROUP_PAD / 2 + py
+            w.apply_geometry()
+
+    def _commit_layout(self, snapshot: dict, created: list[int], text: str) -> None:
+        self.storage.update_positions([(i, w.note.x, w.note.y) for i, w in self.notes.items()])
+        for gid, g in self.groups.items():
+            gr = g.group
+            self.storage.update_group(gid, x=gr.x, y=gr.y, width=gr.width, height=gr.height)
+        self._undo.append({"kind": "arrange", "snapshot": snapshot, "created": created})
+        self._lower_groups()
+        self.refresh_group_counts()
+        self.update_extent()
+        self.undoable.emit(text)
+
+    def arrange_group(self, g: GroupWidget) -> None:
+        self.expand_group(g)
+        ws = sorted(self.group_members(g), key=lambda w: (w.note.y, w.note.x))
+        if not ws:
+            self.message.emit("這個群組裡沒有便利貼")
+            return
+        snapshot = self._snapshot()
+        col_w = max(w.note.width for w in ws)
+        cols = max(1, int((g.group.width - 2 * GROUP_PAD + ARRANGE_GAP) // (col_w + ARRANGE_GAP)))
+        self._layout_into(g, ws, min(cols, len(ws)))
+        self._commit_layout(snapshot, [], f"已整理群組「{g.group.name}」")
+        self.settle(first=[("g", g.group.id)])
+
+    # ================================================================== 佈告欄本身的滑鼠事件
+    def mousePressEvent(self, e):  # noqa: N802
+        self.setFocus(Qt.FocusReason.MouseFocusReason)
+        if e.button() == Qt.MouseButton.MiddleButton:
+            # 中鍵按住拖動整個版面
+            self._pan = {
+                "start": e.globalPosition(),
+                "h": self.view.horizontalScrollBar().value(),
+                "v": self.view.verticalScrollBar().value(),
+            }
+            self.setCursor(Qt.CursorShape.ClosedHandCursor)
+            e.accept()
+            return
+        if e.button() == Qt.MouseButton.LeftButton:
+            if self.cancel_link():
+                self.message.emit("已取消連線")
+                e.accept()
+                return
+            if not (e.modifiers() & Qt.KeyboardModifier.ControlModifier):
+                self.clear_selection()
+            self.band_press(e)
+        e.accept()
+
+    def mouseMoveEvent(self, e):  # noqa: N802
+        if self._pan is not None:
+            delta = e.globalPosition() - self._pan["start"]
+            self.view.horizontalScrollBar().setValue(round(self._pan["h"] - delta.x()))
+            self.view.verticalScrollBar().setValue(round(self._pan["v"] - delta.y()))
+            e.accept()
+            return
+        if self.band_move(e):
+            e.accept()
+            return
+        super().mouseMoveEvent(e)
+
+    def mouseReleaseEvent(self, e):  # noqa: N802
+        if self._pan is not None and e.button() == Qt.MouseButton.MiddleButton:
+            self._pan = None
+            self.unsetCursor()
+            e.accept()
+            return
+        if e.button() == Qt.MouseButton.LeftButton and self.band_release(e):
+            e.accept()
+            return
+        super().mouseReleaseEvent(e)
+
+    def contextMenuEvent(self, e):  # noqa: N802
+        dim = theme.TEXT_DIM
+        menu = theme.dark_menu(self)
+        act_paste = menu.addAction(icons.icon("copy", dim), "貼上\tCtrl+V")
+        n_clip = len(self.storage.clip_items())
+        act_clip = menu.addAction(icons.icon("history", dim), f"剪貼簿歷史（{n_clip}）…\tCtrl+Shift+V")
+        menu.addSeparator()
+        act_text = menu.addAction(icons.icon("text", dim), "新增文字便利貼\tCtrl+N")
+        nm = theme.dark_menu(menu, "新增其他")
+        nm.setIcon(icons.icon("plus", dim))
+        act_img = nm.addAction(icons.icon("image", dim), "圖片便利貼")
+        act_link = nm.addAction(icons.icon("link", dim), "網址便利貼")
+        act_file = nm.addAction(icons.icon("file", dim), "檔案便利貼…")
+        nm.addSeparator()
+        tpl_pos = self.to_logical(e.pos())
+        tpl_acts = self._template_menu(nm, QPointF(max(0.0, tpl_pos.x() - 20), max(0.0, tpl_pos.y() - 20)))
+        menu.addMenu(nm)
+        menu.addSeparator()
+
+        # 佈告欄：切換、管理，以及整個佈告欄的動作
+        bm = theme.dark_menu(menu, "佈告欄")
+        bm.setIcon(icons.icon("layout", dim))
+        board_acts = {}
+        for bd in self.storage.all_boards():
+            a = bm.addAction(bd.name)
+            a.setCheckable(True)
+            a.setChecked(bd.id == self.storage.board_id)
+            board_acts[a] = ("switch", bd.id)
+        bm.addSeparator()
+        board_acts[bm.addAction("新增佈告欄…")] = ("add", None)
+        board_acts[bm.addAction("重新命名目前佈告欄…")] = ("rename", self.storage.board_id)
+        if len(self.storage.all_boards()) > 1:
+            board_acts[bm.addAction("刪除目前佈告欄…")] = ("delete", self.storage.board_id)
+        bm.addSeparator()
+        act_board_md = bm.addAction(icons.icon("copy", dim), "整個佈告欄複製成 Markdown")
+        act_board_md.setEnabled(bool(self.notes))
+        previews = [w for w in self.notes.values() if w.has_preview() and w.note.type != "text"]
+        act_all_preview = None
+        all_hidden = False
+        if previews:
+            all_hidden = all(w.preview_hidden() for w in previews)
+            act_all_preview = bm.addAction(icons.icon("eye" if all_hidden else "eye-off", dim),
+                                           "顯示所有預覽圖" if all_hidden else "收起所有預覽圖")
+        menu.addMenu(bm)
+
+        # 外觀：主題、字體大小、小地圖
+        look = theme.dark_menu(menu, "外觀")
+        look.setIcon(icons.icon("palette", dim))
+        theme_acts = {}
+        pref = self.storage.get_setting("theme", "dark")
+        for key, label in THEME_OPTIONS:
+            a = look.addAction(label)
+            a.setCheckable(True)
+            a.setChecked(pref == key)
+            theme_acts[a] = key
+        look.addSeparator()
+        fs = theme.dark_menu(look, "字體大小")
+        for scale, label in theme.FONT_SCALES:
+            a = fs.addAction(label)
+            a.setCheckable(True)
+            a.setChecked(abs(theme.FONT_SCALE - scale) < 0.01)
+            theme_acts[a] = ("font", scale)
+        look.addMenu(fs)
+        act_map = look.addAction(icons.icon("map", dim), "顯示小地圖")
+        act_map.setCheckable(True)
+        act_map.setChecked(self.view.minimap.enabled_by_user)
+        menu.addMenu(look)
+        menu.addSeparator()
+
+        archive_n = len(self.storage.archived_notes())
+        act_archive = menu.addAction(icons.icon("archive", dim), f"封存（{archive_n}）…")
+        trash_n = len(self.storage.deleted_notes())
+        act_trash = menu.addAction(icons.icon("trash", dim), f"垃圾桶（{trash_n}）…")
+        bk = theme.dark_menu(menu, "備份")
+        bk.setIcon(icons.icon("backup", dim))
+        act_backup_now = bk.addAction("立即備份")
+        act_backups = bk.addAction("還原備份／開啟資料夾…")
+        menu.addMenu(bk)
+        act_guide = menu.addAction(icons.icon("help", dim), "使用說明")
+        pos = self.to_logical(e.pos())
+        chosen = menu.exec(e.globalPos())
+        if chosen in board_acts:
+            kind, bid = board_acts[chosen]
+            win = self.window()
+            if kind == "switch":
+                self.switch_board(bid)
+            elif hasattr(win, f"{kind}_board"):
+                getattr(win, f"{kind}_board")(*(() if kind == "add" else (bid,)))
+            return
+        if chosen is act_guide:
+            self.show_guide()
+            return
+        if chosen in tpl_acts:
+            kind, val = tpl_acts[chosen]
+            self.run_template_action(kind, val, QPointF(max(0.0, pos.x() - 20), max(0.0, pos.y() - 20)))
+            return
+        if chosen is act_clip:
+            self.open_clip_history()
+            return
+        if chosen is act_trash:
+            self.open_trash()
+            return
+        if chosen is act_archive:
+            self.open_archive()
+            return
+        if chosen in theme_acts:
+            v = theme_acts[chosen]
+            if isinstance(v, tuple):
+                self.set_font_scale(v[1])
+            else:
+                self.set_theme_pref(v)
+            return
+        if chosen is act_board_md:
+            self.copy_board_markdown()
+            return
+        if chosen is act_backup_now:
+            self.backup_now()
+            return
+        if chosen is act_backups:
+            self.open_backups()
+            return
+        if chosen is act_map:
+            mm = self.view.minimap
+            mm.enabled_by_user = act_map.isChecked()
+            self.storage.set_setting("minimap", mm.enabled_by_user)
+            mm.refresh()
+            return
+        if chosen is not None and chosen is act_all_preview:
+            self.toggle_preview(previews, hide=not all_hidden)
+            return
+        if chosen is act_paste:
+            specs = specs_from_mime(QApplication.clipboard().mimeData(), self.storage)
+            if specs:
+                self.add_specs(specs, QPointF(max(0.0, pos.x() - 20), max(0.0, pos.y() - 20)))
+            else:
+                self.message.emit("剪貼簿沒有可以貼上的內容")
+        elif chosen is act_text:
+            self.new_text_note(QPointF(max(0.0, pos.x() - 20), max(0.0, pos.y() - 20)))
+        elif chosen is act_img:
+            self.new_image_note(QPointF(max(0.0, pos.x() - 20), max(0.0, pos.y() - 20)))
+        elif chosen is act_link:
+            self.new_link_note(QPointF(max(0.0, pos.x() - 20), max(0.0, pos.y() - 20)))
+        elif chosen is act_file:
+            self.new_file_note(QPointF(max(0.0, pos.x() - 20), max(0.0, pos.y() - 20)))
+
+    # ================================================================== 拖放
+    def dragEnterEvent(self, e):  # noqa: N802
+        if self._own_note(e) is not None:   # 從檔案便利貼圖示拖出又放回：移動便利貼
+            e.setDropAction(Qt.DropAction.MoveAction)
+            e.accept()
+            return
+        if e.source() is not None:      # 其他內部拖曳（例如編輯框文字）不處理
+            e.ignore()
+            return
+        if can_accept(e.mimeData()):
+            e.acceptProposedAction()
+        else:
+            e.ignore()
+
+    def _own_note(self, e) -> NoteWidget | None:
+        """拖放來源是面板上的檔案便利貼（從圖示拖出）時回傳它。"""
+        src = e.source()
+        return src if isinstance(src, NoteWidget) and src.note.id in self.notes else None
+
+    def dragMoveEvent(self, e):  # noqa: N802
+        w = self._own_note(e)
+        if w is not None:
+            # 從圖示拖出又放回面板：當成移動便利貼，群組框高亮
+            target = self._group_at(self.to_logical(e.position()))
+            for g in self.groups.values():
+                g.set_highlight(g is target)
+            e.setDropAction(Qt.DropAction.MoveAction)
+            e.accept()
+            return
+        if can_accept(e.mimeData()):
+            e.acceptProposedAction()
+
+    def dragLeaveEvent(self, e):  # noqa: N802
+        for g in self.groups.values():
+            g.set_highlight(False)
+
+    def drop_note_at(self, w: NoteWidget, x: float, y: float) -> None:
+        """把便利貼移到 (x, y)，並和一般拖放一樣自動排進群組或避開重疊。"""
+        self._finish_anim()
+        nid = w.note.id
+        src = self._group_at(w.logical_rect().center())
+        members = {gid: {m.note.id for m in self.group_members(g)} - {nid}
+                   for gid, g in self.groups.items() if not g.collapsed}
+        bases = {gid: g.full_rect() for gid, g in self.groups.items() if not g.collapsed}
+        w.note.x, w.note.y = max(0.0, x), max(0.0, y)
+        w.apply_geometry()
+        self.storage.update_positions([(nid, w.note.x, w.note.y)])
+        target = self._group_at(w.logical_rect().center())
+        affected = {g.group.id for g in (src, target) if g is not None and not g.collapsed}
+        gs = [self.groups[gid] for gid in affected]
+        if target is not None and target.collapsed:
+            self._add_to_collapsed(target, [w])
+            if gs:
+                self.relayout_groups(gs, members={gid: members.get(gid, set()) for gid in affected})
+            return
+        if target is not None:
+            members.setdefault(target.group.id, set()).add(nid)
+        self.relayout_groups(gs, dropped={nid}, last=[] if target is not None else [("n", nid)],
+                             members={gid: members.get(gid, set()) for gid in affected}, bases=bases)
+
+    def dropEvent(self, e):  # noqa: N802
+        for g in self.groups.values():
+            g.set_highlight(False)
+        w = self._own_note(e)
+        if w is not None:
+            pos = self.to_logical(e.position())
+            grab = w.drag_grab_offset()
+            self.drop_note_at(w, pos.x() - grab.x(), pos.y() - grab.y())
+            e.setDropAction(Qt.DropAction.MoveAction)
+            e.accept()
+            return
+        specs = specs_from_mime(e.mimeData(), self.storage)
+        if not specs:
+            self.message.emit("無法辨識拖入的內容")
+            e.ignore()
+            return
+        pos = self.to_logical(e.position())
+        self.add_specs(specs, QPointF(max(0.0, pos.x() - 20), max(0.0, pos.y() - 20)))
+        e.acceptProposedAction()
+
+    # ================================================================== 新增
+    def spawn_position(self, width: float, height: float = 150.0) -> QPointF:
+        c = self.view.visible_logical_center()
+        x = max(0.0, c.x() - width / 2)
+        y = max(0.0, c.y() - height / 2)
+        while any(abs(w.note.x - x) < 1 and abs(w.note.y - y) < 1 for w in self.notes.values()):
+            x += SPAWN_OFFSET
+            y += SPAWN_OFFSET
+        return QPointF(x, y)
+
+    def add_from_spec(self, spec: NoteSpec, pos: QPointF | None = None,
+                      color: str | None = None, select: bool = True) -> NoteWidget:
+        width = theme.DEFAULT_WIDTH.get(spec.type, 240.0)
+        if pos is None:
+            pos = self.spawn_position(width)
+        top = max((w.note.z for w in self.notes.values()), default=0)
+        note = self.storage.add_note(
+            type=spec.type, title=spec.title, body=spec.body,
+            color=color or theme.DEFAULT_COLOR.get(spec.type, "yellow"),
+            image_path=spec.image_path, x=pos.x(), y=pos.y(), width=width, z=top + 1,
+        )
+        w = self._make_widget(note)
+        w.raise_()
+        if not self._passes_filter(w):
+            self.set_filter("all")
+        if select:
+            self.set_selection({note.id})
+        if note.type == "link" and not note.image_path:
+            self.request_preview(note.id)
+        if note.type == "img":
+            self.ocr_note(w, show=False)
+        self._emit_counts()
+        g = self._group_at(w.logical_rect().center())
+        if g is not None and not g.collapsed:
+            self.relayout_groups([g], dropped={note.id})
+        else:
+            self.settle(last=[("n", note.id)])
+        return w
+
+    def add_specs(self, specs: list[NoteSpec], pos: QPointF | None = None) -> None:
+        created = []
+        for i, spec in enumerate(specs):
+            p = QPointF(pos.x() + SPAWN_OFFSET * i, pos.y() + SPAWN_OFFSET * i) if pos else None
+            if spec.type == "img_url":
+                self._download_remote_image(spec, p)
+                continue
+            created.append(self.add_from_spec(spec, p, select=False).note.id)
+        if created:
+            self.set_selection(set(created))
+            self.view.ensure_note_visible(self.notes[created[-1]])
+
+    def _download_remote_image(self, spec: NoteSpec, pos: QPointF | None) -> None:
+        """從瀏覽器拖入的圖片網址：下載後建立圖片便利貼，失敗則改建網址便利貼。"""
+        self._remote_seq += 1
+        key = ("remote", self._remote_seq)
+        self._remote_images[key] = (spec, pos)
+        self.message.emit("正在下載圖片…")
+        self.previews.fetch_image(key, spec.body)
+
+    def _known_tags(self) -> list[str]:
+        return [t for t, _ in self.all_tags()]
+
+    def _apply_extras(self, w: NoteWidget, r) -> None:
+        """新增便利貼後套用編輯框裡的標籤與提醒。"""
+        fields = {}
+        if r.tags:
+            fields["tags"] = r.tags
+        if r.due_at:
+            fields.update(due_at=r.due_at, reminded=0)
+            if getattr(r, "repeat", ""):
+                fields["repeat"] = r.repeat
+        if not fields:
+            return
+        self.storage.update_note(w.note.id, **fields)
+        for k, v in fields.items():
+            setattr(w.note, k, v)
+        w.refresh()
+        self._apply_visibility(w)
+        self.after_note_resized(w)
+        self._emit_counts()
+
+    def new_text_note(self, pos: QPointF | None = None) -> None:
+        dlg = NoteEditor(self.window(), self.storage, "text", known_tags=self._known_tags())
+        if dlg.exec() != QDialog.DialogCode.Accepted:
+            return
+        r = dlg.result_values()
+        w = self.add_from_spec(NoteSpec("text", r.title, r.body), pos, color=r.color)
+        self._apply_extras(w, r)
+
+    def new_link_note(self, pos: QPointF | None = None) -> None:
+        dlg = NoteEditor(self.window(), self.storage, "link", known_tags=self._known_tags())
+        if dlg.exec() != QDialog.DialogCode.Accepted:
+            return
+        r = dlg.result_values()
+        title = r.title or domain_of(r.body)
+        w = self.add_from_spec(NoteSpec("link", title, r.body), pos, color=r.color)
+        self._apply_extras(w, r)
+        self.view.ensure_note_visible(w)
+
+    # ================================================================== 提醒
+    def set_due(self, ws: list[NoteWidget], due_at: str | None) -> None:
+        for w in ws:
+            w.note.due_at = due_at
+            w.note.reminded = 0
+            self.storage.update_note(w.note.id, due_at=due_at, reminded=0)
+            w.refresh()
+            self.after_note_resized(w)
+        if due_at:
+            from .note_widget import format_due
+            self.message.emit(f"已設定提醒：{format_due(due_at)}")
+
+    def _due_menu(self, parent_menu, targets: list[NoteWidget]):
+        """右鍵「提醒」子選單，回傳 {action: 動作}。"""
+        from datetime import datetime, timedelta
+        dim = theme.TEXT_DIM
+        m = theme.dark_menu(parent_menu, "提醒")
+        m.setIcon(icons.icon("bell", dim))
+        now = datetime.now().replace(second=0, microsecond=0)
+        options = [("30 分鐘後", now + timedelta(minutes=30)), ("1 小時後", now + timedelta(hours=1)),
+                   ("3 小時後", now + timedelta(hours=3))]
+        tonight = now.replace(hour=20, minute=0)
+        if tonight > now + timedelta(minutes=30):
+            options.append(("今天晚上 8:00", tonight))
+        tomorrow = (now + timedelta(days=1)).replace(hour=9, minute=0)
+        options.append(("明天早上 9:00", tomorrow))
+        days = (7 - now.weekday()) % 7 or 7
+        options.append(("下週一早上 9:00", (now + timedelta(days=days)).replace(hour=9, minute=0)))
+        acts = {}
+        for label, t in options:
+            acts[m.addAction(label)] = ("set", t.isoformat(timespec="seconds"))
+        m.addSeparator()
+        acts[m.addAction("自訂時間…")] = ("custom", None)
+        if any(t.note.due_at for t in targets):
+            rm = theme.dark_menu(m, "重複")
+            cur = {t.note.repeat for t in targets if t.note.due_at}
+            for key, label in REPEAT_LABELS.items():
+                a = rm.addAction(label)
+                a.setCheckable(True)
+                a.setChecked(cur == {key})
+                acts[a] = ("repeat", key)
+            m.addMenu(rm)
+            acts[m.addAction(icons.icon("x", dim), "清除提醒")] = ("clear", None)
+        parent_menu.addMenu(m)
+        return acts
+
+    def _tag_menu(self, parent_menu, targets: list[NoteWidget]):
+        dim = theme.TEXT_DIM
+        m = theme.dark_menu(parent_menu, "標籤")
+        m.setIcon(icons.icon("tag", dim))
+        acts = {}
+        for tag, _ in self.all_tags():
+            a = m.addAction(f"#{tag}")
+            a.setCheckable(True)
+            a.setChecked(all(tag in t.note.tag_list() for t in targets))
+            acts[a] = ("toggle", tag)
+        if acts:
+            m.addSeparator()
+        acts[m.addAction("新增標籤…")] = ("new", None)
+        if any(t.note.tags for t in targets):
+            acts[m.addAction(icons.icon("x", dim), "清除標籤")] = ("clear", None)
+        parent_menu.addMenu(m)
+        return acts
+
+    def _run_tag_action(self, targets: list[NoteWidget], kind: str, tag: str | None) -> None:
+        if kind == "toggle" and tag:
+            if all(tag in t.note.tag_list() for t in targets):
+                for t in targets:
+                    self.set_tags([t], ",".join(x for x in t.note.tag_list() if x != tag))
+            else:
+                self.add_tag(targets, tag)
+        elif kind == "new":
+            text, ok = theme.ask_text(self.window(), "新增標籤", "標籤名稱（可用逗號一次輸入多個）：")
+            if ok and text.strip():
+                from .storage import parse_tags
+                for t in parse_tags(text).split(","):
+                    self.add_tag(targets, t)
+        elif kind == "clear":
+            self.set_tags(targets, "")
+
+    def reveal_note(self, w: NoteWidget) -> None:
+        """捲到便利貼並選取（被篩選或收合群組藏起來時先顯示出來）。"""
+        if w.isHidden():
+            self.set_filter("all")
+            self.set_tag_filter(None)
+            for gid, ids in list(self._collapsed_hidden.items()):
+                if w.note.id in ids and gid in self.groups:
+                    self.toggle_group(self.groups[gid])
+        self.set_selection({w.note.id})
+        self.view.ensure_note_visible(w)
+
+    def check_reminders(self) -> list:
+        """提醒時間到的便利貼（所有佈告欄）：標記為已提醒並回傳。"""
+        from datetime import datetime
+        due = self.storage.due_notes(datetime.now().isoformat(timespec="seconds"))
+        for n in due:
+            nxt = next_due(n.due_at, n.repeat) if n.repeat else None
+            fields = {"due_at": nxt, "reminded": 0} if nxt else {"reminded": 1}
+            self.storage.update_note(n.id, **fields)
+            w = self.notes.get(n.id)
+            if w is not None:
+                for k, v in fields.items():
+                    setattr(w.note, k, v)
+                w.update()
+        return due
+
+    def _on_app_state(self, state) -> None:
+        if state != Qt.ApplicationState.ApplicationActive:
+            return
+        for w in list(self.notes.values()):
+            if w.note.type == "file" and w.file_signature() != w._file_sig:
+                old_h = w.logical_h
+                w.refresh()             # 檔案被刪除、搬走或內容改變：重新讀取
+                if w.logical_h != old_h:
+                    self.after_note_resized(w)
+
+    def new_file_note(self, pos: QPointF | None = None) -> None:
+        files, _ = QFileDialog.getOpenFileNames(
+            self.window(), "選擇檔案（只記錄位置，不複製）", str(Path.home()), "所有檔案 (*)",
+            options=QFileDialog.Option.DontUseNativeDialog,
+        )
+        specs = [s for s in (spec_from_file(f) for f in files) if s]
+        if specs:
+            self.add_specs(specs, pos)
+
+    def open_file(self, w: NoteWidget) -> None:
+        path = Path(w.note.body)
+        w.refresh()
+        if not path.exists():
+            self.message.emit(f"找不到檔案：{path}")
+            return
+        if not QDesktopServices.openUrl(QUrl.fromLocalFile(str(path))):
+            self.message.emit("無法開啟這個檔案")
+
+    def reveal_file(self, w: NoteWidget) -> None:
+        """在檔案總管中顯示並選取檔案（檔案不在時開啟所在資料夾）。"""
+        import subprocess
+        path = Path(w.note.body)
+        try:
+            if path.exists():
+                subprocess.Popen(f'explorer /select,"{path}"')
+            elif path.parent.exists():
+                subprocess.Popen(f'explorer "{path.parent}"')
+            else:
+                self.message.emit(f"找不到檔案或資料夾：{path}")
+        except OSError:
+            self.message.emit("無法開啟檔案總管")
+
+    def new_image_note(self, pos: QPointF | None = None) -> None:
+        files, _ = QFileDialog.getOpenFileNames(
+            self.window(), "選擇圖片", str(Path.home()), IMAGE_FILTER,
+            options=QFileDialog.Option.DontUseNativeDialog,
+        )
+        specs = [s for s in (spec_from_image_file(f, self.storage) for f in files) if s]
+        if files and not specs:
+            self.message.emit("無法讀取選擇的圖片")
+        if specs:
+            self.add_specs(specs, pos)
+
+    def paste_from_clipboard(self) -> None:
+        specs = specs_from_mime(QApplication.clipboard().mimeData(), self.storage)
+        if not specs:
+            self.message.emit("剪貼簿沒有可以貼上的內容")
+            return
+        self.add_specs(specs)
+
+    # ================================================================== 網址預覽
+    def request_preview(self, note_id: int, notify: bool = True) -> None:
+        w = self.notes.get(note_id)
+        if w is None or w.note.type != "link":
+            return
+        tried = set(self.storage.get_setting("preview_tried", []) or [])
+        if note_id not in tried:
+            tried.add(note_id)
+            self.storage.set_setting("preview_tried", sorted(tried))
+        w.preview_loading = True
+        w.update()
+        if notify:
+            self._preview_notify.add(note_id)
+        self.previews.fetch(note_id, w.note.body)
+
+    def _fetch_missing_previews(self) -> None:
+        tried = set(self.storage.get_setting("preview_tried", []) or [])
+        for i, w in list(self.notes.items()):
+            if (w.note.type == "link" and not w.note.image_path and i not in tried
+                    and not w.note.hide_preview):
+                self.request_preview(i, notify=False)
+
+    def _on_preview(self, key, result) -> None:
+        if isinstance(key, tuple):
+            self._on_remote_image(key, result)
+            return
+        note = self.storage.get_note(key)
+        w = self.notes.get(key)
+        notify = key in self._preview_notify
+        self._preview_notify.discard(key)
+        if w is not None:
+            w.preview_loading = False
+            w.update()
+        if notify and (result is None or not result.image_name) and note is not None:
+            self.message.emit(f"無法取得 {domain_of(note.body)} 的預覽圖（可按右鍵「重新抓取預覽」再試）")
+        if note is None or note.type != "link" or result is None:
+            return
+        fields = {}
+        if result.image_name:
+            fields["image_path"] = result.image_name
+        if result.title and (not note.title or note.title == domain_of(note.body)):
+            fields["title"] = result.title[:120]
+        if not fields:
+            return
+        old = note.image_path
+        self.storage.update_note(key, **fields)
+        if old and "image_path" in fields:
+            self.storage.remove_image_if_unused(old)
+        if w is not None:
+            for k, v in fields.items():
+                setattr(w.note, k, v)
+            w.refresh()
+            w.set_dimmed(not self._matches_search(w))
+            self.after_note_resized(w)
+
+    def _on_remote_image(self, key, result) -> None:
+        spec, pos = self._remote_images.pop(key, (None, None))
+        if spec is None:
+            return
+        if result is not None and result.image_name:
+            name = spec.body.rsplit("/", 1)[-1].split("?")[0] or "image"
+            w = self.add_from_spec(NoteSpec("img", spec.title, name, result.image_name), pos)
+        else:
+            self.message.emit("圖片下載失敗，改存成網址便利貼")
+            w = self.add_from_spec(NoteSpec("link", domain_of(spec.body), spec.body), pos)
+        self.view.ensure_note_visible(w)
+
+    def remove_preview(self, w: NoteWidget) -> None:
+        old = w.note.image_path
+        if not old:
+            return
+        w.note.image_path = None
+        self.storage.update_note(w.note.id, image_path=None)
+        self.storage.remove_image_if_unused(old)
+        w.refresh()
+        self.after_note_resized(w)
+
+    # ================================================================== 編輯
+    def edit_note(self, w: NoteWidget) -> None:
+        dlg = NoteEditor(self.window(), self.storage, w.note.type, w.note, known_tags=self._known_tags())
+        if dlg.exec() != QDialog.DialogCode.Accepted:
+            return
+        r = dlg.result_values()
+        n = w.note
+        if (r.title, r.body, r.color, r.tags) != (n.title, n.body, n.color, n.tags):
+            self.record_history(w)
+        fields = {"title": r.title, "body": r.body, "color": r.color, "tags": r.tags,
+                  "repeat": getattr(r, "repeat", "")}
+        if r.due_at != n.due_at:
+            fields.update(due_at=r.due_at, reminded=0)
+        old_image = None
+        refetch = False
+        if n.type == "file" and not r.title:
+            fields["title"] = Path(r.body).name or r.body
+        if n.type == "link":
+            if not r.title:
+                fields["title"] = domain_of(r.body)
+            if r.body != n.body:
+                refetch = True
+                if n.image_path:
+                    old_image = n.image_path
+                    fields["image_path"] = None
+        if n.type == "img":
+            fields["body"] = n.body
+            if r.new_image:
+                try:
+                    fields["image_path"] = self.storage.import_image_file(r.new_image)
+                    fields["body"] = Path(r.new_image).name
+                    old_image = n.image_path
+                except OSError:
+                    self.message.emit("無法複製新的圖片")
+        if n.type == "img" and r.new_image:
+            fields["ocr_text"] = ""
+        self.storage.update_note(n.id, **fields)
+        for k, v in fields.items():
+            setattr(n, k, v)
+        if old_image:
+            self.storage.remove_image_if_unused(old_image)
+        if n.type == "img" and r.new_image:
+            self.ocr_note(w, show=False)
+        w.refresh()
+        self._apply_visibility(w)
+        if refetch:
+            self.request_preview(n.id)
+        self.after_note_resized(w)
+        self._emit_counts()
+
+    def toggle_check(self, w: NoteWidget, line_index: int) -> None:
+        """切換文字便利貼中第 line_index 行的勾選狀態。"""
+        from .note_widget import toggle_check_line
+        lines = w.note.body.split("\n")
+        if not 0 <= line_index < len(lines):
+            return
+        new = toggle_check_line(lines[line_index])
+        if new is None:
+            return
+        lines[line_index] = new
+        body = "\n".join(lines)
+        w.note.body = body
+        self.storage.update_note(w.note.id, body=body)
+        w.refresh()
+        from .note_widget import checklist_counts
+        done, total = checklist_counts(body)
+        if total and done == total and not w.note.hide_preview:
+            nid = w.note.id
+            QTimer.singleShot(700, lambda: self._auto_collapse(nid))
+
+    def _auto_collapse(self, nid: int) -> None:
+        """清單全部勾完：稍等一下讓人看到打勾，再自動收合。"""
+        from .note_widget import checklist_counts
+        w = self.notes.get(nid)
+        if w is None or w.note.hide_preview:
+            return
+        done, total = checklist_counts(w.note.body)
+        if total and done == total:
+            self.toggle_preview([w], hide=True)
+            self.message.emit("清單全部完成，已自動收合（點 👁 可展開）")
+
+    def reorder_lines(self, w: NoteWidget, body: str, old_body: str) -> None:
+        """勾選項目拖曳排序後存檔（可 Ctrl+Z 復原）。"""
+        w.note.body = body
+        self.storage.update_note(w.note.id, body=body)
+        w.refresh()
+        self._undo.append({"kind": "note_body", "id": w.note.id, "body": old_body,
+                           "text": "已復原項目順序"})
+        self.undoable.emit("已調整項目順序")
+
+    def set_color(self, widgets: list[NoteWidget], color: str) -> None:
+        for w in widgets:
+            w.note.color = color
+            self.storage.update_note(w.note.id, color=color)
+            w.update()
+
+    def copy_content(self, w: NoteWidget) -> None:
+        cb = QApplication.clipboard()
+        n = w.note
+        if n.type == "img":
+            path = w.image_file()
+            img = QImage(str(path)) if path else QImage()
+            if img.isNull():
+                self.message.emit("找不到圖片檔")
+                return
+            cb.setImage(img)
+        elif n.type == "link":
+            cb.setText(n.body)
+        elif n.type == "file":
+            mime = QMimeData()
+            mime.setUrls([QUrl.fromLocalFile(n.body)])   # 可在檔案總管貼上（複製檔案）
+            mime.setText(n.body)                         # 或在文字欄位貼上路徑
+            cb.setMimeData(mime)
+        else:
+            cb.setText("\n".join(t for t in (n.title, n.body) if t))
+        self.message.emit("已複製到剪貼簿")
+
+    # ================================================================== 刪除與復原
+    def delete_selected(self) -> None:
+        if self.selection:
+            self.delete_notes(sorted(self.selection))
+        elif self.selected_group in self.groups:
+            self.remove_group(self.groups[self.selected_group])
+
+    def _remove_note_widgets(self, ids: list[int]) -> None:
+        if self._drag and self._drag["widget"].note.id in ids:
+            self._drag = None
+        self.storage.soft_delete(ids)
+        for i in ids:
+            w = self.notes.pop(i)
+            w.hide()
+            w.deleteLater()
+        self.selection -= set(ids)
+
+    def open_trash(self) -> None:
+        from .trash_dialog import TrashDialog
+        TrashDialog(self).exec()
+
+    def restore_from_trash(self, ids: list[int]) -> None:
+        """從垃圾桶還原：放回原位置，與其他東西重疊時自動讓開。"""
+        self.storage.restore(ids)
+        self._bring_back(ids, "已還原 {n} 張便利貼")
+
+    def _bring_back(self, ids: list[int], text: str) -> None:
+        """把便利貼放回面板原位置（垃圾桶還原、取回封存、復原封存），重疊時自動讓開。"""
+        self._finish_anim()
+        restored = []
+        for i in ids:
+            note = self.storage.get_note(i)
+            if note is not None and i not in self.notes:
+                note.z = self.storage.max_z() + 1
+                self.storage.set_z(i, note.z)
+                restored.append(self._make_widget(note))
+        if not restored:
+            return
+        self._restack()
+        gs = {}
+        free = []
+        for w in restored:
+            g = self._group_at(w.logical_rect().center())
+            if g is not None and g.collapsed:
+                self._add_to_collapsed(g, [w])
+            elif g is not None:
+                gs[g.group.id] = g
+            else:
+                free.append(("n", w.note.id))
+        if gs:
+            self.relayout_groups(list(gs.values()))
+        if free:
+            self.settle(last=free)
+        self.refresh_group_counts()
+        self.update_extent()
+        self._emit_counts()
+        self.set_selection({w.note.id for w in restored if not w.isHidden()})
+        if restored and not restored[0].isHidden():
+            self.view.ensure_note_visible(restored[0])
+        self.link_layer.update()
+        self.message.emit(text.format(n=len(restored)))
+
+    def delete_notes(self, ids: list[int]) -> None:
+        ids = [i for i in ids if i in self.notes]
+        if not ids:
+            return
+        self._remove_note_widgets(ids)
+        self._undo.append({"kind": "delete", "notes": ids, "groups": []})
+        self.refresh_group_counts()
+        self.update_extent()
+        self._emit_counts()
+        self.undoable.emit(f"已刪除 {len(ids)} 張便利貼")
+
+    def undo(self) -> bool:
+        if not self._undo:
+            return False
+        self._finish_anim()
+        entry = self._undo.pop()
+        kind = entry["kind"]
+        if kind == "delete":
+            gids = entry.get("groups", [])
+            self.storage.set_group_deleted(gids, False)
+            for gid in gids:
+                group = self.storage.get_group(gid)
+                if group is not None and gid not in self.groups:
+                    self._make_group(group)
+            ids = entry.get("notes", [])
+            self.storage.restore(ids)
+            restored = []
+            for i in ids:
+                note = self.storage.get_note(i)
+                if note is not None and i not in self.notes:
+                    self._make_widget(note)
+                    restored.append(i)
+            self._restack()
+            for gid in gids:
+                g = self.groups.get(gid)
+                if g is not None and g.collapsed:
+                    self._hide_collapsed_members(g)
+            self.set_selection({i for i in restored if not self.notes[i].isHidden()})
+            parts = []
+            if gids:
+                parts.append(f"{len(gids)} 個群組")
+            if restored:
+                parts.append(f"{len(restored)} 張便利貼")
+            self.message.emit("已復原 " + "、".join(parts) if parts else "已復原")
+        elif kind == "create_group":
+            for gid in entry["groups"]:
+                self._release_collapsed(gid)
+                g = self.groups.pop(gid, None)
+                self.storage.set_group_deleted([gid], True)
+                if g is not None:
+                    g.hide()
+                    g.deleteLater()
+            self.select_group(None)
+            self.message.emit("已復原：移除新增的群組")
+        elif kind == "created":
+            self._undo_created(entry)
+        elif kind == "archive":
+            self._undo_archive(entry)
+        elif kind == "note_body":
+            w = self.notes.get(entry["id"])
+            self.storage.update_note(entry["id"], body=entry["body"])
+            if w is not None:
+                w.note.body = entry["body"]
+                w.refresh()
+            self.message.emit(entry.get("text", "已復原"))
+        elif kind == "arrange":
+            snap = entry["snapshot"]
+            for gid in entry["created"]:
+                self._release_collapsed(gid)
+                g = self.groups.pop(gid, None)
+                self.storage.set_group_deleted([gid], True)
+                if g is not None:
+                    g.hide()
+                    g.deleteLater()
+            for gid, (x, y, w_, h_) in snap["group_rects"].items():
+                g = self.groups.get(gid)
+                if g is not None:
+                    g.group.x, g.group.y, g.group.width, g.group.height = x, y, w_, h_
+                    g.apply_geometry()
+                    self.storage.update_group(gid, x=x, y=y, width=w_, height=h_)
+            items = []
+            for i, (x, y) in snap["notes"].items():
+                w = self.notes.get(i)
+                if w is not None:
+                    w.note.x, w.note.y = x, y
+                    w.apply_geometry()
+                    items.append((i, x, y))
+            self.storage.update_positions(items)
+            self.message.emit(entry.get("text", "已復原整理前的位置"))
+        self.refresh_group_counts()
+        self.update_extent()
+        self._emit_counts()
+        return True
+
+    # 舊名稱相容
+    undo_delete = undo
+
+    # ================================================================== 右鍵選單
+    def show_context_menu(self, w: NoteWidget, global_pos: QPoint) -> None:
+        self.ensure_selected(w)
+        targets = self._targets(w)
+        multi = len(targets) > 1
+        dim = theme.TEXT_DIM
+        menu = theme.dark_menu(self)
+
+        # ── 常用：編輯、外觀與分類
+        act_edit = None if multi else menu.addAction(icons.icon("edit", dim), "編輯")
+
+        color_menu = theme.dark_menu(menu, "變更顏色")
+        color_menu.setIcon(icons.icon("palette", dim))
+        color_actions = {}
+        for name in theme.COLOR_ORDER:
+            a = color_menu.addAction(icons.color_dot_icon(theme.NOTE_COLORS[name]["ac"]),
+                                     theme.COLOR_LABELS[name])
+            a.setCheckable(True)
+            a.setChecked(all(t.note.color == name for t in targets))
+            color_actions[a] = name
+        self._custom_color_items(color_menu, color_actions, [t.note.color for t in targets])
+        menu.addMenu(color_menu)
+        tag_acts = self._tag_menu(menu, targets)
+        due_acts = self._due_menu(menu, targets)
+
+        # 連線：只有一個選項時直接放在第一層
+        link_items = []
+        if len(targets) == 2:
+            link_items.append(("連線這兩張", None, ("pair", None)))
+        elif not multi:
+            link_items.append(("連線到…（再點另一張）", None, ("start", None)))
+        mine = [] if multi else self.links_of(w.note.id)
+        for lid, other in mine:
+            o = self.notes[other].note
+            name = (o.title or (o.body.split("\n")[0] if o.body else "") or "便利貼")[:30]
+            link_items.append((f"移除與「{name}」的連線", "x", ("remove", lid)))
+        if multi and any(self.links_of(t.note.id) for t in targets):
+            link_items.append(("移除這些便利貼的所有連線", "x", ("remove_all", None)))
+        link_acts = {}
+        if len(link_items) == 1:
+            text, _ic, val = link_items[0]
+            link_acts[menu.addAction(icons.icon("link-arrow", dim), text)] = val
+        elif link_items:
+            lm = theme.dark_menu(menu, "連線")
+            lm.setIcon(icons.icon("link-arrow", dim))
+            for i, (text, ic, val) in enumerate(link_items):
+                if i and ic and not link_items[i - 1][1]:
+                    lm.addSeparator()
+                link_acts[lm.addAction(icons.icon(ic, dim), text) if ic else lm.addAction(text)] = val
+            menu.addMenu(lm)
+
+        align_acts = {}
+        if multi:
+            am = theme.dark_menu(menu, "對齊與分佈")
+            am.setIcon(icons.icon("align", dim))
+            for i, (key, label) in enumerate(ALIGN_OPTIONS):
+                if i in (3, 6):
+                    am.addSeparator()
+                a = am.addAction(label)
+                a.setEnabled(len(targets) >= (3 if key in ("hdist", "vdist") else 2))
+                align_acts[a] = key
+            menu.addMenu(am)
+
+        # ── 內容：複製、這種便利貼專屬的動作
+        menu.addSeparator()
+        cm = theme.dark_menu(menu, "複製")
+        cm.setIcon(icons.icon("copy", dim))
+        act_copy = None if multi else cm.addAction("複製內容")
+        act_md = cm.addAction("複製成 Markdown")
+        cm.addSeparator()
+        act_dup = cm.addAction(icons.icon("duplicate", dim), "建立副本\tCtrl+D")
+        menu.addMenu(cm)
+        act_ocr = act_refetch = act_unpreview = act_open_image = act_open_file = act_reveal = None
+        if not multi and w.note.type == "img":
+            act_open_image = menu.addAction(icons.icon("external", dim), "開啟原圖")
+            act_ocr = menu.addAction(icons.icon("text", dim), "辨識圖片文字")
+        if not multi and w.note.type == "file":
+            act_open_file = menu.addAction(icons.icon("external", dim), "開啟檔案")
+            act_reveal = menu.addAction(icons.icon("folder", dim), "在檔案總管中顯示")
+        previews = [t for t in targets if t.has_preview()]
+        act_preview = None
+        hidden = False
+        if previews:
+            hidden = all(t.preview_hidden() for t in previews)
+            word = "清單" if all(t.note.type == "text" for t in previews) else "預覽"
+            act_preview = menu.addAction(icons.icon("eye" if hidden else "eye-off", dim),
+                                         (f"展開{word}" if word == "清單" else "顯示預覽圖") if hidden
+                                         else (f"收合{word}" if word == "清單" else "收起預覽圖"))
+        all_pinned = all(t.note.pinned for t in targets)
+        act_pin = menu.addAction(icons.icon("pin-note", dim), "取消釘選" if all_pinned else "釘選（固定位置）")
+
+        # ── 較少用：收進「更多」
+        more = theme.dark_menu(menu, "更多")
+        more.setIcon(icons.icon("more", dim))
+        act_top = more.addAction(icons.icon("to-top", dim), "移到最上層")
+        act_bottom = more.addAction(icons.icon("to-bottom", dim), "移到最下層")
+        boards = [bd for bd in self.storage.all_boards() if bd.id != self.storage.board_id]
+        move_acts = {}
+        if boards:
+            mm = theme.dark_menu(more, "移到佈告欄")
+            mm.setIcon(icons.icon("layout", dim))
+            for bd in boards:
+                move_acts[mm.addAction(bd.name)] = bd.id
+            more.addMenu(mm)
+        act_tpl = act_hist = None
+        if not multi and w.note.type == "link":
+            more.addSeparator()
+            act_refetch = more.addAction(icons.icon("image", dim), "重新抓取預覽")
+            if w.note.image_path:
+                act_unpreview = more.addAction(icons.icon("x", dim), "移除預覽圖")
+        if not multi:
+            more.addSeparator()
+            if w.note.type in ("text", "link"):
+                act_tpl = more.addAction(icons.icon("template", dim), "存成範本…")
+            n_hist = self.storage.history_count(w.note.id)
+            if n_hist:
+                act_hist = more.addAction(icons.icon("history", dim), f"修改歷史（{n_hist}）…")
+        menu.addMenu(more)
+
+        menu.addSeparator()
+        act_archive = menu.addAction(icons.icon("archive", dim), f"封存 {len(targets)} 張" if multi else "封存")
+        label = f"刪除 {len(targets)} 張" if multi else "刪除"
+        act_delete = menu.addAction(icons.icon("trash", "#E06C6C"), label)
+
+        chosen = menu.exec(global_pos)
+        if chosen is None:
+            return
+        if chosen is act_dup:
+            self.duplicate_notes(targets)
+            return
+        if chosen in align_acts:
+            self.align_notes(targets, align_acts[chosen])
+            return
+        if act_tpl is not None and chosen is act_tpl:
+            self.save_as_template(w)
+            return
+        if act_hist is not None and chosen is act_hist:
+            self.open_history(w)
+            return
+        if chosen is act_md:
+            self.copy_markdown(targets)
+            return
+        if act_ocr is not None and chosen is act_ocr:
+            self.ocr_note(w)
+            return
+        if chosen is act_archive:
+            self.archive_notes(targets)
+            return
+        if chosen in link_acts:
+            kind, lid = link_acts[chosen]
+            if kind == "pair":
+                a, b = sorted(targets, key=lambda t: (t.note.y, t.note.x))
+                self.link_notes(a, b)
+            elif kind == "start":
+                self.start_link(w)
+            elif kind == "remove":
+                self.remove_link(lid)
+            elif kind == "remove_all":
+                self.remove_links_of(targets)
+            return
+        if chosen in move_acts:
+            self.move_to_board(targets, move_acts[chosen])
+            return
+        if chosen is act_pin:
+            self.set_pinned(targets, not all_pinned)
+            return
+        if chosen in tag_acts:
+            self._run_tag_action(targets, *tag_acts[chosen])
+            return
+        if chosen in due_acts:
+            kind, value = due_acts[chosen]
+            if kind == "set":
+                self.set_due(targets, value)
+            elif kind == "clear":
+                self.set_due(targets, None)
+            elif kind == "custom":
+                self.edit_note(w)
+            elif kind == "repeat":
+                self.set_repeat(targets, value)
+            return
+        if chosen is act_edit:
+            self.edit_note(w)
+        elif chosen in color_actions:
+            name = self._resolve_color_choice(color_actions[chosen], w.note.color)
+            if name:
+                self.set_color(targets, name)
+        elif chosen is act_copy:
+            self.copy_content(w)
+        elif chosen is act_open_image and act_open_image is not None:
+            path = w.image_file()
+            if path and path.is_file():
+                QDesktopServices.openUrl(QUrl.fromLocalFile(str(path)))
+            else:
+                self.message.emit("找不到圖片檔")
+        elif chosen is act_open_file and act_open_file is not None:
+            self.open_file(w)
+        elif chosen is act_reveal and act_reveal is not None:
+            self.reveal_file(w)
+        elif chosen is act_refetch and act_refetch is not None:
+            self.message.emit("正在抓取預覽…")
+            self.request_preview(w.note.id)
+        elif chosen is act_unpreview and act_unpreview is not None:
+            self.remove_preview(w)
+        elif act_preview is not None and chosen is act_preview:
+            self.toggle_preview(previews, hide=not hidden)
+        elif chosen is act_top:
+            for t in sorted(targets, key=lambda t: t.note.z):
+                self.bring_to_front(t)
+        elif chosen is act_bottom:
+            for t in sorted(targets, key=lambda t: t.note.z, reverse=True):
+                self.send_to_back(t)
+        elif chosen is act_delete:
+            self.delete_notes([t.note.id for t in targets])
+
+    def show_group_menu(self, g: GroupWidget, global_pos: QPoint) -> None:
+        self.set_selection(set())
+        self.select_group(g.group.id)
+        dim = theme.TEXT_DIM
+        menu = theme.dark_menu(self)
+        act_edit = menu.addAction(icons.icon("edit", dim), "編輯群組")
+        color_menu = theme.dark_menu(menu, "變更顏色")
+        color_menu.setIcon(icons.icon("palette", dim))
+        color_actions = {}
+        for name in theme.COLOR_ORDER:
+            a = color_menu.addAction(icons.color_dot_icon(theme.NOTE_COLORS[name]["ac"]),
+                                     theme.COLOR_LABELS[name])
+            a.setCheckable(True)
+            a.setChecked(g.group.color == name)
+            color_actions[a] = name
+        self._custom_color_items(color_menu, color_actions, [g.group.color])
+        menu.addMenu(color_menu)
+        act_toggle = menu.addAction(icons.icon("chevron-down" if g.collapsed else "chevron-right", dim),
+                                    "展開群組" if g.collapsed else "收合群組")
+        sm = theme.dark_menu(menu, "整理與排序")
+        sm.setIcon(icons.icon("sort", dim))
+        act_arrange = sm.addAction(icons.icon("layout", dim), "自動整理")
+        sm.addSeparator()
+        sort_acts = {sm.addAction(label): key for key, label in SORT_OPTIONS}
+        menu.addMenu(sm)
+        menu.addSeparator()
+        act_select = menu.addAction(icons.icon("group", dim), "選取群組內便利貼")
+        act_gmd = menu.addAction(icons.icon("copy", dim), "複製成 Markdown")
+        menu.addSeparator()
+        act_remove = menu.addAction(icons.icon("x", dim), "移除群組（保留便利貼）")
+        act_delete_all = menu.addAction(icons.icon("trash", "#E06C6C"), "刪除群組與其中的便利貼")
+        chosen = menu.exec(global_pos)
+        if chosen is None:
+            return
+        if chosen is act_edit:
+            self.edit_group(g)
+        elif chosen in color_actions:
+            name = self._resolve_color_choice(color_actions[chosen], g.group.color)
+            if name:
+                g.group.color = name
+                self.storage.update_group(g.group.id, color=g.group.color)
+                g.update()
+        elif chosen is act_toggle:
+            self.toggle_group(g)
+        elif chosen is act_arrange:
+            self.arrange_group(g)
+        elif chosen in sort_acts:
+            self.sort_group(g, sort_acts[chosen])
+        elif chosen is act_gmd:
+            self.copy_group_markdown(g)
+        elif chosen is act_select:
+            self.set_selection({w.note.id for w in self.group_members(g) if not w.isHidden()})
+        elif chosen is act_remove:
+            self.remove_group(g)
+        elif chosen is act_delete_all:
+            self.remove_group(g, with_notes=True)
+
+
+# ====================================================================== 浮動元件
+class FilterChip(QPushButton):
+    def __init__(self, text: str, parent=None):
+        super().__init__(parent)
+        self.setObjectName("filterChip")
+        self.setCheckable(True)
+        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(11, 0, 11, 0)
+        lay.setSpacing(6)
+        self.name_label = QLabel(text)
+        self.count_label = QLabel("0")
+        for lbl in (self.name_label, self.count_label):
+            lbl.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+            lay.addWidget(lbl)
+        self.toggled.connect(self._restyle)
+        self._restyle(False)
+
+    def _restyle(self, checked: bool) -> None:
+        color = theme.hx("#F1F2F5") if checked else theme.hx("#A3A8B2")
+        weight = 600 if checked else 400
+        self.name_label.setStyleSheet(f"color:{color}; font-size:13px; font-weight:{weight};")
+        self.count_label.setStyleSheet(f"color:{theme.TEXT_DIM}; font-size:12px;")
+        self.updateGeometry()
+
+    def set_count(self, n: int) -> None:
+        self.count_label.setText(str(n))
+        self.updateGeometry()
+
+    def sizeHint(self):  # noqa: N802
+        s = self.layout().sizeHint()
+        s.setHeight(28)
+        return s
+
+    def minimumSizeHint(self):  # noqa: N802
+        return self.sizeHint()
+
+
+class FilterBar(QFrame):
+    filter_selected = Signal(str)
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setObjectName("filterBar")
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(4, 4, 4, 4)
+        lay.setSpacing(2)
+        self.group = QButtonGroup(self)
+        self.group.setExclusive(True)
+        self.chips: dict[str, FilterChip] = {}
+        for key, text in (("all", "全部"), ("text", "文字"), ("img", "圖片"), ("link", "網址"),
+                          ("file", "檔案")):
+            chip = FilterChip(text, self)
+            self.group.addButton(chip)
+            lay.addWidget(chip)
+            self.chips[key] = chip
+            chip.clicked.connect(lambda _=False, k=key: self.filter_selected.emit(k))
+        self.chips["all"].setChecked(True)
+        # 標籤：按鈕顯示目前標籤，點開選單選擇
+        self.tag_btn = QPushButton("# 標籤", self)
+        self.tag_btn.setObjectName("tagFilterButton")
+        self.tag_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.tag_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.tag_btn.clicked.connect(self._show_tag_menu)
+        lay.addSpacing(6)
+        lay.addWidget(self.tag_btn)
+        self._tags: list[tuple[str, int]] = []
+        self._tag: str | None = None
+        self._refresh_tag_btn()
+
+    tag_selected = Signal(object)
+
+    def set_tags(self, tags) -> None:
+        self._tags = list(tags)
+        self._refresh_tag_btn()
+
+    def set_tag(self, tag) -> None:
+        self._tag = tag
+        self._refresh_tag_btn()
+
+    def _refresh_tag_btn(self) -> None:
+        if self._tag:
+            self.tag_btn.setText(f"#{self._tag}  ✕")
+            self.tag_btn.setProperty("active", True)
+            self.tag_btn.setToolTip("點一下清除標籤篩選")
+        else:
+            self.tag_btn.setText("# 標籤 ▾")
+            self.tag_btn.setProperty("active", False)
+            self.tag_btn.setToolTip("依標籤篩選" if self._tags else "還沒有標籤：右鍵便利貼「標籤…」可加上")
+        self.tag_btn.style().unpolish(self.tag_btn)
+        self.tag_btn.style().polish(self.tag_btn)
+        self.adjustSize()
+
+    def _show_tag_menu(self) -> None:
+        if self._tag:
+            self.tag_selected.emit(None)
+            return
+        menu = theme.dark_menu(self)
+        if not self._tags:
+            a = menu.addAction("還沒有標籤")
+            a.setEnabled(False)
+        for tag, n in self._tags:
+            a = menu.addAction(f"#{tag}    {n}")
+            a.triggered.connect(lambda _=False, t=tag: self.tag_selected.emit(t))
+        menu.exec(self.tag_btn.mapToGlobal(self.tag_btn.rect().bottomLeft()))
+
+    def set_counts(self, counts: dict) -> None:
+        for k, chip in self.chips.items():
+            chip.set_count(counts.get(k, 0))
+        self.adjustSize()
+
+    def set_current(self, key: str) -> None:
+        chip = self.chips.get(key)
+        if chip and not chip.isChecked():
+            chip.setChecked(True)
+
+
+class HintBar(QLabel):
+    clicked = Signal()
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setObjectName("hintBar")
+        self.setTextFormat(Qt.TextFormat.RichText)
+        self.set_zoom(1.0)
+
+    def set_zoom(self, zoom: float) -> None:
+        sep = f'<span style="color:{theme.hx("#3A3F48")}">&nbsp;&nbsp;│&nbsp;&nbsp;</span>'
+        self.setText(
+            f"拖曳便利貼可自由移動{sep}中鍵拖動版面{sep}Ctrl+F 搜尋{sep}"
+            f'<span style="color:{theme.hx("#B9BDC6")}">{round(zoom * 100)}%</span>'
+        )
+        self.adjustSize()
+
+
+class MiniMap(QWidget):
+    """左下角小地圖：整個佈告欄的縮圖，點擊或拖曳快速移動畫面。內容比視窗大時才顯示。"""
+    MAX_W = 220
+    MAX_H = 150
+
+    def __init__(self, view: "BoardView"):
+        super().__init__(view)
+        self.view = view
+        self.enabled_by_user = True
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setToolTip("小地圖：點擊或拖曳移動畫面（空白處右鍵可關閉）")
+        self._timer = QTimer(self)
+        self._timer.setInterval(300)
+        self._timer.timeout.connect(self.refresh)
+        self._timer.start()
+        self._dragging = False
+        self.hide()
+
+    def _extent(self) -> tuple[float, float]:
+        b = self.view.board
+        return max(1.0, b.width() / b.zoom), max(1.0, b.height() / b.zoom)
+
+    def _scale(self) -> float:
+        ew, eh = self._extent()
+        return min((self.width() - 8) / ew, (self.height() - 8) / eh)
+
+    def refresh(self) -> None:
+        b = self.view.board
+        vp = self.view.viewport()
+        need = self.enabled_by_user and (b.width() > vp.width() + 2 or b.height() > vp.height() + 2)
+        if need:
+            ew, eh = self._extent()
+            s = min(self.MAX_W / ew, self.MAX_H / eh)
+            size = (max(60, round(ew * s) + 8), max(40, round(eh * s) + 8))
+            if (self.width(), self.height()) != size:
+                self.resize(*size)
+                self.view.place_overlays()
+            if self.isHidden():
+                self.show()
+                self.view.place_overlays()
+            # 內容或可見範圍有變才重畫（原本每 0.3 秒都整個重畫，閒置時也在耗 CPU）
+            sig = self._content_sig()
+            hs, vs, vp = self.view.horizontalScrollBar(), self.view.verticalScrollBar(), self.view.viewport()
+            view = (hs.value(), vs.value(), vp.width(), vp.height())
+            if sig != getattr(self, "_sig", None):
+                self._sig = sig
+                self._pix = None
+                self._view = view
+                self.update()
+            elif view != getattr(self, "_view", None):
+                self._view = view
+                self.update()
+        elif self.isVisible():
+            self.hide()
+
+    def _content_sig(self) -> tuple:
+        b = self.view.board
+        notes = tuple((round(w.note.x), round(w.note.y), round(w.note.width), round(w.logical_h),
+                       w.note.color, w.dimmed, w.isHidden()) for w in b.notes.values())
+        groups = tuple((round(g.group.x), round(g.group.y), round(g.group.width), round(g.logical_rect().height()),
+                        g.group.color) for g in b.groups.values())
+        return (self.width(), self.height(), self.devicePixelRatioF(), theme.MODE, round(b.zoom, 4),
+                b.width(), b.height(), notes, groups)
+
+    def invalidate(self) -> None:
+        self._pix = None
+        self._sig = None
+        self.update()
+
+    def paintEvent(self, e):  # noqa: N802
+        dpr = self.devicePixelRatioF()
+        pix = getattr(self, "_pix", None)
+        if pix is None or pix.size() != QSize(round(self.width() * dpr), round(self.height() * dpr)):
+            pix = QPixmap(round(self.width() * dpr), round(self.height() * dpr))
+            pix.setDevicePixelRatio(dpr)
+            pix.fill(Qt.GlobalColor.transparent)
+            pp = QPainter(pix)
+            self._paint_content(pp)
+            pp.end()
+            self._pix = pix
+        p = QPainter(self)
+        p.drawPixmap(0, 0, pix)
+        b = self.view.board
+        s = self._scale()
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        p.translate(4, 4)
+        hs, vs, vp = self.view.horizontalScrollBar(), self.view.verticalScrollBar(), self.view.viewport()
+        z = b.zoom
+        view_r = QRectF(hs.value() / z * s, vs.value() / z * s, vp.width() / z * s, vp.height() / z * s)
+        p.setBrush(theme.overlay(18))
+        p.setPen(QPen(QColor(theme.TEXT_MAIN), 1.2))
+        p.drawRect(view_r)
+        p.end()
+
+    def _paint_content(self, p: QPainter) -> None:
+        b = self.view.board
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        p.setPen(QPen(QColor(theme.hx("#2E323A")), 1))
+        p.setBrush(QColor(23, 25, 30, 225) if theme.MODE != "light" else QColor(255, 255, 255, 250))
+        p.drawRoundedRect(QRectF(0.5, 0.5, self.width() - 1, self.height() - 1), 8, 8)
+        s = self._scale()
+        p.translate(4, 4)
+        for g in b.groups.values():
+            r = g.logical_rect()
+            col = QColor(theme.note_colors(g.group.color)["ac"])
+            col.setAlphaF(0.55)
+            p.setPen(QPen(col, 1))
+            fill = QColor(col)
+            fill.setAlphaF(0.10)
+            p.setBrush(fill)
+            p.drawRoundedRect(QRectF(r.x() * s, r.y() * s, r.width() * s, r.height() * s), 2, 2)
+        p.setPen(Qt.PenStyle.NoPen)
+        for w in b.notes.values():
+            if w.isHidden():
+                continue
+            r = w.logical_rect()
+            col = QColor(theme.note_colors(w.note.color)["ac"])
+            col.setAlphaF(0.35 if w.dimmed else 0.85)
+            p.setBrush(col)
+            p.drawRoundedRect(QRectF(r.x() * s, r.y() * s, max(2.0, r.width() * s), max(2.0, r.height() * s)),
+                              1.5, 1.5)
+
+    def _jump(self, pos) -> None:
+        s = self._scale()
+        if s <= 0:
+            return
+        b = self.view.board
+        lx, ly = (pos.x() - 4) / s, (pos.y() - 4) / s
+        vp = self.view.viewport()
+        self.view.horizontalScrollBar().setValue(round(lx * b.zoom - vp.width() / 2))
+        self.view.verticalScrollBar().setValue(round(ly * b.zoom - vp.height() / 2))
+        self.update()
+
+    def mousePressEvent(self, e):  # noqa: N802
+        if e.button() == Qt.MouseButton.LeftButton:
+            self._dragging = True
+            self._jump(e.position())
+        e.accept()
+
+    def mouseMoveEvent(self, e):  # noqa: N802
+        if self._dragging:
+            self._jump(e.position())
+        e.accept()
+
+    def mouseReleaseEvent(self, e):  # noqa: N802
+        self._dragging = False
+        e.accept()
+
+
+class Toast(QFrame):
+    undo_clicked = Signal()
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setObjectName("toast")
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(14, 8, 10, 8)
+        lay.setSpacing(12)
+        self.label = QLabel()
+        self.label.setObjectName("toastText")
+        self.undo_btn = QPushButton("復原")
+        self.undo_btn.setObjectName("toastUndo")
+        self.undo_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.undo_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.undo_btn.clicked.connect(self.undo_clicked)
+        lay.addWidget(self.label)
+        lay.addWidget(self.undo_btn)
+        self._timer = QTimer(self)
+        self._timer.setSingleShot(True)
+        self._timer.timeout.connect(self.hide)
+        self.hide()
+
+    def show_message(self, text: str, undo: bool = False, msec: int = 5000) -> None:
+        self.label.setText(text)
+        self.undo_btn.setVisible(undo)
+        self.adjustSize()
+        self.show()
+        self.raise_()
+        self._timer.start(msec)
+        parent = self.parentWidget()
+        if isinstance(parent, BoardView):
+            parent.place_overlays()
+
+
+# ====================================================================== 捲動容器
+class BoardView(QScrollArea):
+    def __init__(self, storage: Storage, parent=None):
+        super().__init__(parent)
+        self.setFrameShape(QFrame.Shape.NoFrame)
+        self.setWidgetResizable(False)
+        self.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+        self.viewport().setObjectName("boardViewport")
+        self.apply_background()
+        self._wheel_acc = 0
+
+        self.board = Board(storage, self)
+        self.setWidget(self.board)
+
+        self.filter_bar = FilterBar(self)
+        self.filter_bar.hide()          # 分類篩選列不顯示
+        self.hint_bar = HintBar(self)
+        self.hint_bar.hide()            # 右下提示列不顯示
+        self.toast = Toast(self)
+        self.minimap = MiniMap(self)
+        self.minimap.enabled_by_user = bool(storage.get_setting("minimap", True))
+
+        b = self.board
+        b.counts_changed.connect(self.filter_bar.set_counts)
+        b.filter_changed.connect(self.filter_bar.set_current)
+        b.tags_changed.connect(self.filter_bar.set_tags)
+        b.tag_filter_changed.connect(self.filter_bar.set_tag)
+        self.filter_bar.filter_selected.connect(b.set_filter)
+        self.filter_bar.tag_selected.connect(b.set_tag_filter)
+        b.zoom_changed.connect(self._on_zoom_changed)
+        b.undoable.connect(lambda t: self.toast.show_message(t, undo=True))
+        b.message.connect(lambda t: self.toast.show_message(t, msec=2500))
+        self.toast.undo_clicked.connect(b.undo)
+
+    # ---------------------------------------------------------------- 座標
+    def apply_background(self) -> None:
+        """佈告欄底色。用 #boardViewport 限定範圍，避免樣式往下套到右鍵選單等子元件。"""
+        self.viewport().setStyleSheet(f"#boardViewport {{ background:{theme.BOARD_BG}; }}")
+
+    def visible_logical_center(self) -> QPointF:
+        vp = self.viewport()
+        z = self.board.zoom
+        return QPointF((self.horizontalScrollBar().value() + vp.width() / 2) / z,
+                       (self.verticalScrollBar().value() + vp.height() / 2) / z)
+
+    def ensure_note_visible(self, w: NoteWidget) -> None:
+        g = w.geometry()
+        self.ensureVisible(g.center().x(), g.center().y(), g.width() // 2 + 20, g.height() // 2 + 20)
+
+    def scroll_pos(self) -> tuple[int, int]:
+        return self.horizontalScrollBar().value(), self.verticalScrollBar().value()
+
+    def set_scroll_pos(self, x: int, y: int) -> None:
+        self.horizontalScrollBar().setValue(int(x))
+        self.verticalScrollBar().setValue(int(y))
+
+    # ---------------------------------------------------------------- 縮放
+    def set_zoom(self, zoom: float, anchor: QPointF | None = None) -> None:
+        zoom = round(max(ZOOM_MIN, min(ZOOM_MAX, zoom)), 2)
+        old = self.board.zoom
+        if abs(zoom - old) < 1e-6:
+            return
+        vp = self.viewport()
+        if anchor is None:
+            anchor = QPointF(vp.width() / 2, vp.height() / 2)
+        hs, vs = self.horizontalScrollBar(), self.verticalScrollBar()
+        lx = (hs.value() + anchor.x()) / old
+        ly = (vs.value() + anchor.y()) / old
+        self.board.set_zoom(zoom)
+        hs.setValue(round(lx * zoom - anchor.x()))
+        vs.setValue(round(ly * zoom - anchor.y()))
+
+    def zoom_step(self, steps: int, anchor: QPointF | None = None) -> None:
+        current = round(self.board.zoom * 10) / 10
+        self.set_zoom(current + 0.1 * steps, anchor)
+
+    def _on_zoom_changed(self, zoom: float) -> None:
+        self.hint_bar.set_zoom(zoom)
+        self.place_overlays()
+
+    def wheelEvent(self, e):  # noqa: N802
+        if e.modifiers() & Qt.KeyboardModifier.ControlModifier:
+            self._wheel_acc += e.angleDelta().y()
+            steps = int(self._wheel_acc / 120)
+            if steps:
+                self._wheel_acc -= steps * 120
+                self.zoom_step(steps, e.position())
+            e.accept()
+            return
+        super().wheelEvent(e)
+
+    # ---------------------------------------------------------------- 浮動元件位置
+    def resizeEvent(self, e):  # noqa: N802
+        super().resizeEvent(e)
+        self.board.update_extent()
+        self.place_overlays()
+
+    def showEvent(self, e):  # noqa: N802
+        super().showEvent(e)
+        self.place_overlays()
+
+    def place_overlays(self) -> None:
+        vp: QRect = self.viewport().geometry()
+        m = 16
+        if self.toast.isVisible():
+            self.toast.adjustSize()
+            self.toast.move(vp.right() - self.toast.width() - m + 1,
+                            vp.bottom() - self.toast.height() - m + 1)
+        if self.minimap.isVisible():
+            self.minimap.move(vp.left() + m, vp.bottom() - self.minimap.height() - m + 1)
+        for w in (self.hint_bar, self.minimap, self.toast):
+            w.raise_()
