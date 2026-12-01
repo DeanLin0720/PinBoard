@@ -113,6 +113,8 @@ def _first_line(n) -> str:
 def note_markdown(n, storage) -> str:
     """一張便利貼轉成 Markdown。"""
     parts: list[str] = []
+    if n.type == "section":
+        return f"---\n\n### {n.title.strip() or '分區'}"
     if n.type == "text":
         if n.title.strip():
             parts.append(f"### {n.title.strip()}")
@@ -445,10 +447,12 @@ class BoardFeatures:
         created, gs, free = [], {}, []
         for i, w in enumerate(sorted(ws, key=lambda w: (w.note.z, w.note.id))):
             n = w.note
-            note = self.storage.add_note(type=n.type, title=n.title, body=n.body, color=n.color,
+            note = self.storage.add_note(type=n.type, title=n.title,
+                                         body="" if n.type == "section" else n.body, color=n.color,
                                          image_path=n.image_path, x=n.x + DUP_OFFSET, y=n.y + DUP_OFFSET,
                                          width=n.width, z=top + 1 + i)
-            extra = {"tags": n.tags, "hide_preview": n.hide_preview, "ocr_text": n.ocr_text}
+            extra = {"tags": n.tags, "hide_preview": 0 if n.type == "section" else n.hide_preview,
+                     "ocr_text": n.ocr_text}
             self.storage.update_note(note.id, **extra)
             for k, v in extra.items():
                 setattr(note, k, v)
@@ -586,6 +590,9 @@ class BoardFeatures:
         if not ws:
             self.message.emit("這個群組裡沒有便利貼")
             return
+        if any(w.note.type == "section" for w in ws):
+            self._sort_within_sections(g, key)
+            return
         from .board import ARRANGE_GAP, GROUP_PAD
         snapshot = self._snapshot()
         ws = sorted(ws, key=self._sort_key(key), reverse=(key == "created_desc"))
@@ -596,19 +603,284 @@ class BoardFeatures:
         self._commit_layout(snapshot, [], f"已將群組「{g.group.name}」{label}排序")
         self.settle(first=[("g", g.group.id)])
 
+    # ------------------------------------------------------------ 分區標題
+    # 群組裡的一列標題：同一欄、標題下方到下一個分區標題之前的便利貼就是這一區。
+    # 收合時把這一區的便利貼藏起來（id 依順序記在標題的 body，hide_preview=1 表示收合），
+    # 藏起來的便利貼疊在標題的位置，跟著標題／群組一起移動，展開時再依原順序排回標題下方。
+    def _section_hidden_map(self) -> dict:
+        out = {}
+        for i, w in self.notes.items():
+            if w.note.type == "section" and w.note.hide_preview:
+                ids = [x for x in w.section_hidden_ids() if x in self.notes and x != i]
+                if ids:
+                    out[i] = ids
+        return out
+
+    def _section_hidden_ids(self) -> set:
+        return {i for ids in self._section_hidden_map().values() for i in ids}
+
+    def _section_hidden_of(self, nid: int) -> list:
+        w = self.notes.get(nid)
+        if w is None:
+            return []
+        return [x for x in w.section_hidden_ids() if x in self.notes and x != nid]
+
+    def _apply_sections(self) -> None:
+        """把收合分區裡的便利貼藏起來（載入、復原後）。"""
+        hidden = self._section_hidden_ids()
+        for i in hidden:
+            self.notes[i].hide()
+        if hidden & self.selection:
+            self.set_selection(self.selection - hidden)
+
+    @staticmethod
+    def _hidden_pos(header_xy, w) -> tuple:
+        from .note_widget import SECTION_H
+        hx, hy = header_xy
+        return (hx, hy + SECTION_H / 2 - w.logical_h / 2)
+
+    def _snap_section_hidden(self) -> None:
+        for hid, ids in self._section_hidden_map().items():
+            h = self.notes[hid]
+            for i in ids:
+                w = self.notes[i]
+                w.note.x, w.note.y = self._hidden_pos((h.note.x, h.note.y), w)
+                w.apply_geometry()
+
+    def _section_members(self, h) -> list:
+        """分區標題底下：同一欄、到下一個分區標題為止的便利貼（由上到下）。"""
+        g = self._group_at(h.logical_rect().center())
+        if g is None:
+            return []
+        hidden = self._section_hidden_ids()
+        col = sorted((w for w in self.group_members(g)
+                      if w is not h and w.note.id not in hidden
+                      and abs(w.note.x - h.note.x) < 2 and w.note.y > h.note.y),
+                     key=lambda w: w.note.y)
+        out = []
+        for w in col:
+            if w.note.type == "section":
+                break
+            out.append(w)
+        return out
+
+    def toggle_section(self, h) -> None:
+        if h.section_collapsed():
+            self.expand_section(h)
+        else:
+            self.collapse_section(h)
+
+    def collapse_section(self, h) -> None:
+        self._finish_anim()
+        g = self._group_at(h.logical_rect().center())
+        if g is None:
+            self.message.emit("分區標題要放在群組裡才能收合")
+            return
+        ws = self._section_members(h)
+        if not ws:
+            self.message.emit("這個分區底下還沒有便利貼")
+            return
+        h.note.hide_preview = 1
+        h.note.body = ",".join(str(w.note.id) for w in ws)
+        self.storage.update_note(h.note.id, hide_preview=1, body=h.note.body)
+        h.refresh()
+        self._apply_sections()
+        self.relayout_groups([g])
+
+    def expand_section(self, h, relayout: bool = True) -> None:
+        from .board import ARRANGE_GAP
+        self._finish_anim()
+        ids = self._section_hidden_of(h.note.id)
+        h.note.hide_preview = 0
+        h.note.body = ""
+        self.storage.update_note(h.note.id, hide_preview=0, body="")
+        h.refresh()
+        g = self._group_at(h.logical_rect().center())
+        members = {w.note.id for w in self.group_members(g)} if g is not None else set()
+        ws = [self.notes[i] for i in ids]
+        moved = []
+        if ws:
+            total = sum(w.logical_h + ARRANGE_GAP for w in ws)
+            if g is not None:
+                # 同一欄、標題下方的便利貼往下移，讓出這一區的位置
+                for i in members:
+                    o = self.notes[i]
+                    if o is not h and i not in ids and abs(o.note.x - h.note.x) < 2 and o.note.y > h.note.y:
+                        o.note.y += total
+                        o.apply_position()
+                        moved.append(o)
+            y = h.note.y + h.logical_h + ARRANGE_GAP
+            for w in ws:
+                w.note.x, w.note.y = h.note.x, y
+                w.apply_geometry()
+                y += w.logical_h + ARRANGE_GAP
+                self._apply_visibility(w)
+                moved.append(w)
+            self.storage.update_positions([(w.note.id, w.note.x, w.note.y) for w in moved])
+        if relayout:
+            if g is not None and not g.collapsed:
+                self.relayout_groups([g], members={g.group.id: members | set(ids)})
+            else:
+                self.settle(first=[("n", h.note.id)])
+        self.refresh_group_counts()
+
+    def _open_sections_for(self, ids) -> None:
+        """刪除／封存／移走分區標題前先展開，藏起來的便利貼才不會跟著消失。"""
+        ids = set(ids)
+        for hid, hidden in self._section_hidden_map().items():
+            if hid in ids and not set(hidden) <= ids:
+                self.expand_section(self.notes[hid])
+        self._finish_anim()
+
+    def rename_section(self, h) -> None:
+        text, ok = theme.ask_text(self.window(), "分區標題", "名稱：", h.note.title)
+        if ok:
+            h.note.title = text.strip()
+            self.storage.update_note(h.note.id, title=h.note.title)
+            h.refresh()
+
+    def _new_section(self, g, x: float, y: float, width: float, name: str):
+        from .board import ARRANGE_GAP  # noqa: F401
+        top = max((w.note.z for w in self.notes.values()), default=0)
+        note = self.storage.add_note(type="section", title=name, body="", color=g.group.color if g else "yellow",
+                                     image_path=None, x=max(0.0, x), y=max(0.0, y), width=width, z=top + 1)
+        w = self._make_widget(note)
+        w.raise_()
+        if g is not None and not g.collapsed:
+            self.relayout_groups([g], dropped={note.id})
+        else:
+            self.settle(last=[("n", note.id)])
+        self._emit_counts()
+        self.set_selection(set())
+        return w
+
+    def _ask_section_name(self):
+        text, ok = theme.ask_text(self.window(), "新增分區標題", "名稱（例如：進行中、已完成）：")
+        return text.strip() if ok else None
+
+    def add_section_in_group(self, g, pos) -> None:
+        """在群組裡點的位置新增分區標題（放進最近的一欄）。"""
+        name = self._ask_section_name()
+        if name is None:
+            return
+        self.expand_group(g)
+        r = g.full_rect()
+        from .board import GROUP_HEADER
+        y = max(pos.y(), r.top() + GROUP_HEADER + 1)
+        cols = sorted({round(w.note.x) for w in self.group_members(g)})
+        width = 240.0
+        same = [w for w in self.group_members(g) if cols and round(w.note.x) == min(cols, key=lambda c: abs(c + 120 - pos.x()))]
+        if same:
+            width = max(w.note.width for w in same)
+        self._new_section(g, pos.x() - width / 2, y - 19, width, name)
+
+    def add_section_above(self, w) -> None:
+        """在這張便利貼上方插入分區標題。"""
+        g = self._group_at(w.logical_rect().center())
+        name = self._ask_section_name()
+        if name is None:
+            return
+        self._new_section(g, w.note.x, w.note.y - 1, w.note.width, name)
+
+    def show_section_menu(self, h, global_pos) -> None:
+        from . import icons
+        dim = theme.TEXT_DIM
+        menu = theme.dark_menu(self)
+        collapsed = h.section_collapsed()
+        act_rename = menu.addAction(icons.icon("edit", dim), "重新命名…")
+        act_toggle = menu.addAction(icons.icon("chevron-down" if collapsed else "chevron-right", dim),
+                                    "展開分區" if collapsed else "收合分區")
+        color_menu = theme.dark_menu(menu, "變更顏色")
+        color_menu.setIcon(icons.icon("palette", dim))
+        color_actions = {}
+        for name in theme.COLOR_ORDER:
+            a = color_menu.addAction(icons.color_dot_icon(theme.NOTE_COLORS[name]["ac"]), theme.COLOR_LABELS[name])
+            a.setCheckable(True)
+            a.setChecked(h.note.color == name)
+            color_actions[a] = name
+        self._custom_color_items(color_menu, color_actions, [h.note.color])
+        menu.addMenu(color_menu)
+        act_md = menu.addAction(icons.icon("copy", dim), "這一區複製成 Markdown")
+        menu.addSeparator()
+        act_del = menu.addAction(icons.icon("trash", "#E06C6C"), "刪除分區標題（保留便利貼）")
+        chosen = menu.exec(global_pos)
+        if chosen is None:
+            return
+        if chosen is act_rename:
+            self.rename_section(h)
+        elif chosen is act_toggle:
+            self.toggle_section(h)
+        elif chosen in color_actions:
+            name = self._resolve_color_choice(color_actions[chosen], h.note.color)
+            if name:
+                self.set_color([h], name)
+        elif chosen is act_md:
+            ws = [h] + (self._section_members(h) if not collapsed else [])
+            self.copy_markdown(ws)
+        elif chosen is act_del:
+            self.delete_notes([h.note.id])
+
+    def _sort_within_sections(self, g, key: str) -> None:
+        """有分區標題的群組：各欄的分區順序不變，只在每一區裡排序。"""
+        from .board import ARRANGE_GAP
+        snapshot = self._snapshot()
+        hmap = self._section_hidden_map()
+        hidden = {i for ids in hmap.values() for i in ids}
+        members = self.group_members(g)
+        kf = self._sort_key(key)
+        rev = key == "created_desc"
+        cols: dict = {}
+        for w in members:
+            if w.note.id not in hidden:
+                cols.setdefault(round(w.note.x), []).append(w)
+        for col in cols.values():
+            col.sort(key=lambda w: w.note.y)
+            y = col[0].note.y
+            order, seg = [], []
+            for w in col + [None]:
+                if w is None or w.note.type == "section":
+                    order.extend(sorted(seg, key=kf, reverse=rev))
+                    seg = []
+                    if w is not None:
+                        order.append(w)
+                else:
+                    seg.append(w)
+            for w in order:
+                w.note.y = y
+                w.apply_position()
+                y += w.logical_h + ARRANGE_GAP
+        for hid, ids in hmap.items():          # 收合的分區裡也照同樣方式排序
+            h = self.notes[hid]
+            h.note.body = ",".join(str(w.note.id) for w in sorted((self.notes[i] for i in ids), key=kf, reverse=rev))
+            self.storage.update_note(hid, body=h.note.body)
+        self._snap_section_hidden()
+        label = dict(SORT_OPTIONS).get(key, "")
+        self._commit_layout(snapshot, [], f"已在群組「{g.group.name}」的各分區內{label}排序")
+        self.relayout_groups([g], members={g.group.id: {w.note.id for w in members}})
+
     # ------------------------------------------------------------ Markdown
     @staticmethod
     def _reading_order(ws):
         return sorted(ws, key=lambda w: (round(w.note.y / 40), w.note.x))
 
-    def markdown_for(self, ws) -> str:
-        return "\n\n".join(md for w in self._reading_order(ws) if (md := note_markdown(w.note, self.storage)))
+    def markdown_for(self, ws, columns: bool = False) -> str:
+        """columns：依欄（由左到右、欄內由上到下）排序，有分區標題的群組用這個才不會把各欄混在一起。
+        收合分區裡藏起來的便利貼接在自己的分區標題後面。"""
+        hmap = self._section_hidden_map()
+        hidden = {i for ids in hmap.values() for i in ids}
+        vis = [w for w in ws if w.note.id not in hidden]
+        order = sorted(vis, key=lambda w: (round(w.note.x), w.note.y)) if columns else self._reading_order(vis)
+        out = []
+        for w in order:
+            out.append(w)
+            out.extend(self.notes[i] for i in hmap.get(w.note.id, ()))
+        return "\n\n".join(md for w in out if (md := note_markdown(w.note, self.storage)))
 
     def group_markdown(self, g) -> str:
         ws = self.group_members(g)
         if g.collapsed:
             ws = [self.notes[i] for i in self._collapsed_hidden.get(g.group.id, set()) if i in self.notes]
-        body = self.markdown_for(ws)
+        body = self.markdown_for(ws, columns=any(w.note.type == "section" for w in ws))
         return f"## {g.group.name or '群組'}" + (f"\n\n{body}" if body else "")
 
     def board_markdown(self) -> str:
@@ -645,6 +917,7 @@ class BoardFeatures:
         ids = [w.note.id for w in ws if w.note.id in self.notes]
         if not ids:
             return
+        self._open_sections_for(ids)
         self._finish_anim()
         src = {g.group.id: g for w in ws if (g := self._group_at(w.logical_rect().center())) is not None
                and not g.collapsed}

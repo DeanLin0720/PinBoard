@@ -37,9 +37,9 @@ COLOR_LABELS = {
     "yellow": "黃色", "blue": "藍色", "green": "綠色",
     "pink": "粉紅色", "purple": "紫色", "orange": "橘色",
 }
-DEFAULT_COLOR = {"text": "yellow", "img": "green", "link": "blue", "file": "purple"}
-TYPE_LABELS = {"text": "文字", "img": "圖片", "link": "網址", "file": "檔案"}
-DEFAULT_WIDTH = {"text": 240.0, "img": 240.0, "link": 260.0, "file": 260.0}
+DEFAULT_COLOR = {"text": "yellow", "img": "green", "link": "blue", "file": "purple", "section": "yellow"}
+TYPE_LABELS = {"text": "文字", "img": "圖片", "link": "網址", "file": "檔案", "section": "分區"}
+DEFAULT_WIDTH = {"text": 240.0, "img": 240.0, "link": 260.0, "file": 260.0, "section": 240.0}
 
 _qcolor_cache: dict[str, dict[str, QColor]] = {}
 

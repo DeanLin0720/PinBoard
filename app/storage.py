@@ -10,13 +10,12 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Iterable
 
-NOTE_TYPES = ("text", "img", "link", "file")
-_NOTE_COLS = "id, type, color, title, body, image_path, x, y, width, z, created_at, updated_at, deleted"
+NOTE_TYPES = ("text", "img", "link", "file", "section")
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS notes (
     id          INTEGER PRIMARY KEY AUTOINCREMENT,
-    type        TEXT NOT NULL CHECK(type IN ('text','img','link','file')),
+    type        TEXT NOT NULL CHECK(type IN ('text','img','link','file','section')),
     color       TEXT NOT NULL DEFAULT 'yellow',
     title       TEXT NOT NULL DEFAULT '',
     body        TEXT NOT NULL DEFAULT '',
@@ -200,18 +199,6 @@ class Storage:
         cols = {r[1] for r in self.conn.execute("PRAGMA table_info(groups)")}
         if "collapsed" not in cols:
             self.conn.execute("ALTER TABLE groups ADD COLUMN collapsed INTEGER NOT NULL DEFAULT 0")
-        # 舊版 notes 表的 CHECK 不含 'file'：重建資料表（保留 id 與所有資料）
-        row = self.conn.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='notes'").fetchone()
-        if row and "'file'" not in row[0]:
-            create = SCHEMA.split("CREATE TABLE IF NOT EXISTS groups")[0]
-            self.conn.commit()
-            self.conn.executescript(
-                "BEGIN;"
-                "ALTER TABLE notes RENAME TO notes_old;"
-                + create +
-                f"INSERT INTO notes ({_NOTE_COLS}) SELECT {_NOTE_COLS} FROM notes_old;"
-                "DROP TABLE notes_old;"
-                "COMMIT;")
         cols = {r[1] for r in self.conn.execute("PRAGMA table_info(notes)")}
         for name, decl in (("hide_preview", "INTEGER NOT NULL DEFAULT 0"),
                            ("tags", "TEXT NOT NULL DEFAULT ''"),
@@ -224,6 +211,24 @@ class Storage:
                            ("ocr_text", "TEXT NOT NULL DEFAULT ''")):
             if name not in cols:
                 self.conn.execute(f"ALTER TABLE notes ADD COLUMN {name} {decl}")
+        # 舊版 notes 表的 CHECK 不含新的便利貼類型（'file'、'section'）：重建資料表。
+        # 先補齊欄位再重建，並複製「所有」欄位，保留 id 與全部資料；重建前先自動備份一份。
+        row = self.conn.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='notes'").fetchone()
+        if row and "'section'" not in row[0]:
+            self.conn.commit()
+            try:
+                self.backup(tag="-before-upgrade")
+            except Exception:  # noqa: BLE001 - 備份失敗不阻擋升級（資料表重建本身在交易內）
+                pass
+            create = SCHEMA.split("CREATE TABLE IF NOT EXISTS groups")[0]
+            names = ", ".join(r[1] for r in self.conn.execute("PRAGMA table_info(notes)"))
+            self.conn.executescript(
+                "BEGIN;"
+                "ALTER TABLE notes RENAME TO notes_old;"
+                + create +
+                f"INSERT INTO notes ({names}) SELECT {names} FROM notes_old;"
+                "DROP TABLE notes_old;"
+                "COMMIT;")
         cols = {r[1] for r in self.conn.execute("PRAGMA table_info(groups)")}
         if "board_id" not in cols:
             self.conn.execute("ALTER TABLE groups ADD COLUMN board_id INTEGER NOT NULL DEFAULT 1")

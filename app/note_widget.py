@@ -40,6 +40,7 @@ LINK_THUMB_H = 120.0
 CHECK_INDENT = 24.0   # 勾選框佔的寬度
 HANDLE_EXTRA = 12.0   # 勾選項目往右縮排，讓左側的拖曳把手更好抓（把手寬 = PAD_X + 此值）
 CHECK_BOX = 15.0
+SECTION_H = 38.0      # 分區標題列高度
 
 # 「- [ ] 項目」「- [x] 項目」或「[ ] 項目」
 CHECK_RE = re.compile(r"^(\s*)(?:[-*]\s+)?\[([ xX])\]\s?(.*)$")
@@ -567,6 +568,10 @@ class NoteWidget(QWidget):
         self.thumb_rect = QRectF()
         self.fpreview_rect = QRectF()
         self.url_rect = QRectF()
+        self.toggle_rect = QRectF()
+        if n.type == "section":
+            self._relayout_section(w)
+            return
         y = PAD_Y + HEADER_H + GAP
 
         if n.type == "text":
@@ -669,6 +674,26 @@ class NoteWidget(QWidget):
         y += FOOTER_H + PAD_Y
         self.logical_h = y
         self.apply_geometry()
+
+    def _relayout_section(self, w: float) -> None:
+        """分區標題：左邊收合箭頭、標題、（收合時）張數，右邊刪除鈕。"""
+        h = SECTION_H
+        self.close_rect = QRectF(w - 8 - CLOSE_SIZE, (h - CLOSE_SIZE) / 2, CLOSE_SIZE, CLOSE_SIZE)
+        self.toggle_rect = QRectF(8, (h - 24) / 2, 24, 24)
+        self.eye_rect = QRectF()
+        self.pin_rect = QRectF()
+        self.footer_rect = QRectF()
+        self.logical_h = h
+        self.apply_geometry()
+
+    def section_collapsed(self) -> bool:
+        return self.note.type == "section" and bool(self.note.hide_preview)
+
+    def section_hidden_ids(self) -> list[int]:
+        """收合的分區標題底下藏起來的便利貼（依原本順序）。"""
+        if not self.section_collapsed():
+            return []
+        return [int(x) for x in self.note.body.split(",") if x.strip().isdigit()]
 
     def _layout_body(self, body: str, f: "_Fonts", inner: float, line_h: float) -> float:
         """逐行排版內文；勾選項目前面留出勾選框位置。回傳高度。"""
@@ -1007,6 +1032,10 @@ class NoteWidget(QWidget):
             base_opacity *= 0.65          # 已完成並收合的清單：淡一點
         p.setOpacity(base_opacity)
 
+        if n.type == "section":
+            self._paint_section(p, f, c, w, h)
+            return
+
         # 卡片底與邊框
         p.setPen(QPen(c["bd"], 1))
         p.setBrush(c["bg"])
@@ -1106,6 +1135,49 @@ class NoteWidget(QWidget):
             p.setPen(QPen(c["ac"], 3, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
             mid = max(PAD_Y + HEADER_H + 14, h / 2)
             p.drawLine(QPointF(w - 3, mid - 14), QPointF(w - 3, mid + 14))
+
+    def _paint_section(self, p: QPainter, f: _Fonts, c, w: float, h: float) -> None:
+        r = QRectF(0.5, 0.5, w - 1, h - 1)
+        fill = QColor(c["bd"])
+        fill.setAlphaF(0.55)
+        p.setPen(QPen(c["ac"] if self.selected or self.merge_target else c["bd"], 2 if self.selected else 1))
+        p.setBrush(fill)
+        p.drawRoundedRect(r, 9, 9)
+        # 收合箭頭
+        tr = self.toggle_rect
+        if self._hover == "sec_toggle":
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(theme.overlay(24))
+            p.drawRoundedRect(tr, 6, 6)
+        icons.paint(p, tr.adjusted(4, 4, -4, -4),
+                    "chevron-right" if self.section_collapsed() else "chevron-down", c["ac"], 2.4)
+        # 標題與張數
+        x = tr.right() + 6
+        right = self.close_rect.left() - 6
+        hidden = len(self.section_hidden_ids())
+        count = f"{hidden} 張" if hidden else ""
+        fm_c = QFontMetricsF(f.meta)
+        cw = fm_c.horizontalAdvance(count) + 10 if count else 0
+        p.setFont(f.small_title)
+        fm = QFontMetricsF(f.small_title)
+        title = fm.elidedText(self.note.title or "未命名分區", Qt.TextElideMode.ElideRight, max(20.0, right - x - cw))
+        p.setPen(c["fg"])
+        p.drawText(QRectF(x, 0, right - x, h), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, title)
+        if count:
+            tx = x + fm.horizontalAdvance(title) + 10
+            p.setFont(f.meta)
+            p.setPen(QColor(theme.TEXT_DIM))
+            p.drawText(QRectF(tx, 0, right - tx, h), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, count)
+        # 刪除鈕（滑鼠移上去才明顯）
+        if self._hover == "close":
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(theme.overlay(22))
+            p.drawRoundedRect(self.close_rect, 6, 6)
+        icons.paint(p, self.close_rect.adjusted(6, 6, -6, -6), "x",
+                    theme.TEXT_SOFT if self._hover == "close" else theme.TEXT_FAINT)
+        if self._hover == "resize" or self._press_target == "resize":
+            p.setPen(QPen(c["ac"], 3, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+            p.drawLine(QPointF(w - 3, h / 2 - 9), QPointF(w - 3, h / 2 + 9))
 
     def _paint_text(self, p: QPainter, f: _Fonts, c, base_opacity: float) -> None:
         p.setPen(c["fg"])
@@ -1342,6 +1414,12 @@ class NoteWidget(QWidget):
         lp = QPointF(pos.x() / self.zoom - self._margin, pos.y() / self.zoom - self._margin)
         if self.close_rect.contains(lp):
             return "close"
+        if self.note.type == "section":
+            if self.toggle_rect.adjusted(-4, -4, 4, 4).contains(lp):
+                return "sec_toggle"
+            if self.note.width - RESIZE_W <= lp.x() <= self.note.width + 1:
+                return "resize"
+            return None
         if not self.pin_rect.isEmpty() and self.pin_rect.contains(lp):
             return "pin"
         if not self.eye_rect.isEmpty() and self.eye_rect.contains(lp):
@@ -1372,7 +1450,7 @@ class NoteWidget(QWidget):
         if hit == self._hover:
             return
         self._hover = hit
-        if hit in ("close", "eye", "pin"):
+        if hit in ("close", "eye", "pin", "sec_toggle"):
             self.setCursor(Qt.CursorShape.ArrowCursor)
         elif hit == "resize":
             self.setCursor(Qt.CursorShape.SizeHorCursor)
@@ -1386,6 +1464,10 @@ class NoteWidget(QWidget):
             self.setToolTip(self.note.body)
         elif (hit or "").startswith("mdlink:"):
             self.setToolTip(self._link_url(hit))
+        elif hit == "sec_toggle":
+            self.setToolTip("展開分區" if self.section_collapsed() else "收合分區（藏起這一區的便利貼）")
+        elif hit == "close" and self.note.type == "section":
+            self.setToolTip("刪除分區標題（便利貼保留）")
         elif hit == "pin":
             self.setToolTip("已釘選：不能拖曳，也不會被自動排列移動\n點一下取消釘選")
         elif hit == "resize":
@@ -1420,7 +1502,7 @@ class NoteWidget(QWidget):
                 self._press_target = hit
                 self._press_pos = e.position()
                 self._press_event = e.clone()
-            elif hit in ("close", "eye", "pin") or (hit or "").startswith("check:"):
+            elif hit in ("close", "eye", "pin", "sec_toggle") or (hit or "").startswith("check:"):
                 self._press_target = hit
             elif hit == "filebox":
                 self._press_target = "filebox"
@@ -1488,6 +1570,9 @@ class NoteWidget(QWidget):
         elif target == "eye" and hit == "eye":
             self.board.toggle_preview([self])
             hit = self._hit(e.position())
+        elif target == "sec_toggle" and hit == "sec_toggle":
+            self.board.toggle_section(self)
+            hit = self._hit(e.position())
         elif target == "url" and hit == "url":
             QDesktopServices.openUrl(to_qurl(self.note.body))
         elif target and target.startswith("mdlink:") and hit == target:
@@ -1537,7 +1622,7 @@ class NoteWidget(QWidget):
         if (hit or "").startswith("handle:"):
             self._press_target = None
             return
-        if hit in ("close", "url", "eye", "pin") or (hit or "").startswith(("check:", "mdlink:")):
+        if hit in ("close", "url", "eye", "pin", "sec_toggle") or (hit or "").startswith(("check:", "mdlink:")):
             self._press_target = hit       # 連點勾選框：當成再點一次，不開啟編輯
             return
         self._press_target = None
