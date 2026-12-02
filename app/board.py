@@ -1081,6 +1081,8 @@ class Board(BoardFeatures, QWidget):
                 group_rects[tid] = rect
                 group_rects.update(sub)
                 note_pos.update(notes)
+        for k, v in given.items():          # 呼叫端事先記下的其他群組成員（例如展開群組前）
+            members.setdefault(k, set(v))
         self.settle(first=[("g", tid) for tid in tops], last=last,
                     members=members, group_rects=group_rects, note_pos=note_pos)
 
@@ -1680,11 +1682,8 @@ class Board(BoardFeatures, QWidget):
         parent = self.parent_of(g)
         kids = self.children_of(g)
         # 展開前先決定成員：收合期間別的便利貼可能已經移進這個群組原本的範圍，不能展開後才用位置判斷
-        members = {}
-        if parent is not None:
-            for o in [parent] + self.children_of(parent):
-                if o is not g:
-                    members[o.group.id] = {w.note.id for w in self.group_members(o)}
+        # 其他展開中的群組也先記下成員：展開後若蓋到別的群組，被蓋住的便利貼仍屬於原本的群組，讓開時一起帶走
+        members = {oid: {w.note.id for w in ws} for oid, ws in self._members_map().items()}
         for c in kids:
             cid = c.group.id
             if c.collapsed:
