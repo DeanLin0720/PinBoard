@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import shutil
 import sqlite3
+import tempfile
 import uuid
 from dataclasses import dataclass
 from datetime import datetime, timedelta
@@ -627,6 +628,8 @@ class Storage:
         finally:
             out.close()
         for r in self.conn.execute("SELECT DISTINCT image_path FROM notes WHERE image_path IS NOT NULL"):
+            if self.is_external_image(r[0]):
+                continue                # 只記位置的原檔不在 images/ 裡，不備份
             src = self.images_dir / r[0]
             if src.is_file() and not (d / "images" / r[0]).exists():
                 try:
@@ -690,6 +693,8 @@ class Storage:
         self._migrate()
         self.conn.commit()
         for n in names:
+            if self.is_external_image(n):
+                continue
             dst = self.images_dir / n
             bak = self.backups_dir / "images" / n
             if not dst.exists() and bak.is_file():
@@ -754,10 +759,36 @@ class Storage:
         self.conn.commit()
 
     # ------------------------------------------------------------ images
+    @staticmethod
+    def is_external_image(name: str | None) -> bool:
+        """圖片記的是原檔位置（從硬碟拖進來或選擇的圖片檔），不是 images/ 裡的檔名。"""
+        return bool(name) and Path(name).is_absolute()
+
     def image_file(self, name: str | None) -> Path | None:
         if not name:
             return None
+        if self.is_external_image(name):
+            return Path(name)
         return self.images_dir / name
+
+    @staticmethod
+    def _is_temp_path(p: Path) -> bool:
+        try:
+            tmp = Path(tempfile.gettempdir()).resolve()
+            return p.resolve().is_relative_to(tmp)
+        except (OSError, ValueError):
+            return False
+
+    def image_ref(self, src: str | Path) -> str:
+        """硬碟上的圖片檔：只記錄位置（和檔案便利貼一樣，不複製）。
+        暫存資料夾裡的檔案（瀏覽器、聊天軟體拖出來的）之後會被清掉，才複製一份進 images/。"""
+        p = Path(src)
+        if self._is_temp_path(p):
+            return self.import_image_file(p)
+        try:
+            return str(p.resolve())
+        except OSError:
+            return str(p.absolute())
 
     def new_image_name(self, ext: str) -> str:
         ext = ext.lower() if ext else ".png"
@@ -773,6 +804,8 @@ class Storage:
         return name
 
     def remove_image_if_unused(self, name: str) -> None:
+        if not name or self.is_external_image(name):
+            return                      # 只記位置的原檔：絕不刪除使用者的檔案
         used = self.conn.execute("SELECT COUNT(*) FROM notes WHERE image_path = ?", (name,)).fetchone()[0]
         used += self.conn.execute("SELECT COUNT(*) FROM clip_history WHERE image_name = ?", (name,)).fetchone()[0]
         if used:

@@ -70,7 +70,7 @@ def spec_from_image_file(path: str | Path, storage) -> NoteSpec | None:
     if not is_image_file(p):
         return None
     try:
-        name = storage.import_image_file(p)
+        name = storage.image_ref(p)     # 只記錄位置，不複製（暫存檔除外）
     except OSError:
         return None
     return NoteSpec("img", p.stem, p.name, name)

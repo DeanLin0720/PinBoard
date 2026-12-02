@@ -573,6 +573,7 @@ class NoteWidget(QWidget):
                 pass
             name = self.note.body or (self.note.image_path or "")
             self._meta_text = " · ".join(t for t in (name, size_txt) if t)
+            self._file_sig = self.file_signature()
         elif self.note.type == "file":
             p = Path(self.note.body)
             self._file_sig = self.file_signature()
@@ -582,8 +583,14 @@ class NoteWidget(QWidget):
 
     def file_signature(self):
         """檔案是否存在與修改時間：切回程式時比對，有變動才重新讀取預覽。"""
+        if self.note.type == "img":
+            if not self.board.storage.is_external_image(self.note.image_path):
+                return None             # images/ 裡的副本不會被別人改
+            path = self.image_file()
+        else:
+            path = Path(self.note.body)
         try:
-            st = Path(self.note.body).stat()
+            st = path.stat()
             return (True, st.st_mtime_ns, st.st_size)
         except OSError:
             return (False, 0, 0)
@@ -1397,7 +1404,8 @@ class NoteWidget(QWidget):
             p.setFont(f.meta)
             p.setPen(c["fg"])
             p.drawText(QRectF(r.left(), r.center().y() + 10, r.width(), 18),
-                       Qt.AlignmentFlag.AlignCenter, "找不到圖片")
+                       Qt.AlignmentFlag.AlignCenter,
+                       "找不到原檔" if self.board.storage.is_external_image(self.note.image_path) else "找不到圖片")
         p.restore()
 
         p.setFont(f.small_title)

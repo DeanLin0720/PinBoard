@@ -2801,7 +2801,7 @@ class Board(BoardFeatures, QWidget):
         if state != Qt.ApplicationState.ApplicationActive:
             return
         for w in list(self.notes.values()):
-            if w.note.type == "file" and w.file_signature() != w._file_sig:
+            if w.note.type in ("file", "img") and w.file_signature() != w._file_sig:
                 old_h = w.logical_h
                 w.refresh()             # 檔案被刪除、搬走或內容改變：重新讀取
                 if w.logical_h != old_h:
@@ -2963,11 +2963,11 @@ class Board(BoardFeatures, QWidget):
             fields["body"] = n.body
             if r.new_image:
                 try:
-                    fields["image_path"] = self.storage.import_image_file(r.new_image)
+                    fields["image_path"] = self.storage.image_ref(r.new_image)
                     fields["body"] = Path(r.new_image).name
                     old_image = n.image_path
                 except OSError:
-                    self.message.emit("無法複製新的圖片")
+                    self.message.emit("無法使用新的圖片")
         if n.type == "img" and r.new_image:
             fields["ocr_text"] = ""
         self.storage.update_note(n.id, **fields)
