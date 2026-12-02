@@ -256,6 +256,7 @@ class LinkLayer(QWidget):
             ends: dict = {}
             centers: dict = {}
             for lid, (s, d) in b.links.items():
+                s, d = b.link_proxy(s), b.link_proxy(d)
                 for me, other in ((s, d), (d, s)):
                     if other not in centers:
                         w = b.link_end(other)
@@ -380,6 +381,11 @@ class LinkLayer(QWidget):
 
     def _segment_inner(self, lid: int, s, d, sel=()):
         b = self.board
+        s0, d0 = s, d
+        s, d = b.link_proxy(s), b.link_proxy(d)
+        proxied = s != s0 or d != d0
+        if proxied and s == d:
+            return None                     # 兩端都在同一個收合群組裡：不畫
         a, c = b.link_end(s), b.link_end(d)
         if a is None or c is None:
             return None
@@ -390,7 +396,8 @@ class LinkLayer(QWidget):
         if ra.intersects(rc) and not grouped:
             return None
         k = self.INSET
-        man = getattr(b, "link_routes", {}).get(lid)
+        # 接到收合群組時用自動路線（自訂路線留著，展開後照舊）
+        man = None if proxied else getattr(b, "link_routes", {}).get(lid)
         if man is not None:
             cur = (ra.x(), ra.y(), rc.x(), rc.y())
             last = self._man_ends.get(lid)
@@ -434,8 +441,8 @@ class LinkLayer(QWidget):
             pts = [_edge_point(ra.adjusted(k, k, -k, -k), rc.center()),
                    _edge_point(rc.adjusted(k / 2, k / 2, -k / 2, -k / 2), ra.center())]
         sg = getattr(b, "selected_group", None)
-        hot = s in sel or d in sel or (sg is not None and ("g", sg) in (s, d)) or lid == self._hover
-        return (lid, pts[0], pts[-1], theme.note_colors(b.link_color(s))["ac"], hot, pts)
+        hot = s0 in sel or d0 in sel or (sg is not None and ("g", sg) in (s, d, s0, d0)) or lid == self._hover
+        return (lid, pts[0], pts[-1], theme.note_colors(b.link_color(s0))["ac"], hot, pts)
 
     # ------------------------------------------------------------ 車道
     # 好幾條連線走同一個縫隙時（路線差不到幾像素、看起來疊在一起），並排錯開：每條一個車道，
@@ -641,8 +648,9 @@ class LinkLayer(QWidget):
         if changed:
             self._last_move = time.perf_counter()
             self._settle.start()
+        grp = isinstance(key, tuple) and key[1] in b.groups and b.groups[key[1]].collapsed
         for lid, (s, d) in b.links.items():
-            touch = key == s or key == d
+            touch = key == s or key == d or (grp and key in (b.link_proxy(s), b.link_proxy(d)))
             if not changed:
                 # 只是選取改變（連線加粗）：重畫就好，不用重新找路
                 r = self._rects.get(lid) if touch else None
@@ -761,6 +769,8 @@ class LinkLayer(QWidget):
         pair = b.links.get(lid)
         if pair is None:
             return None
+        if b.link_proxy(pair[0]) != pair[0] or b.link_proxy(pair[1]) != pair[1]:
+            return None                     # 接到收合群組的連線不能調整路線
         a, c = b.link_end(pair[0]), b.link_end(pair[1])
         if a is None or c is None:
             return None
@@ -1474,8 +1484,29 @@ class BoardFeatures:
     def link_key(w):
         return ("g", w.group.id) if hasattr(w, "group") else w.note.id
 
+    def link_proxy(self, key):
+        """連線實際接到的端點：收合群組裡藏起來的便利貼（或上層群組收合而藏起來的子群組）
+        改接到看得到的收合群組，收合、展開時連線都看得到。"""
+        if isinstance(key, tuple):
+            g = self.groups.get(key[1])
+            if g is not None and g.isHidden():
+                p = self.parent_of(g)
+                if p is not None and p.collapsed and not p.isHidden():
+                    return ("g", p.group.id)
+            return key
+        w = self.notes.get(key)
+        if w is None or not w.isHidden():
+            return key
+        for gid, ids in self._collapsed_hidden.items():
+            if key in ids:
+                g = self.groups.get(gid)
+                if g is not None and not g.isHidden():
+                    return ("g", gid)
+        return key
+
     def link_end(self, key):
-        """端點目前畫得出來的元件（隱藏、不存在回傳 None）。"""
+        """端點目前畫得出來的元件（收合群組裡的便利貼畫在收合的群組上；隱藏、不存在回傳 None）。"""
+        key = self.link_proxy(key)
         w = self.groups.get(key[1]) if isinstance(key, tuple) else self.notes.get(key)
         return None if w is None or w.isHidden() else w
 
