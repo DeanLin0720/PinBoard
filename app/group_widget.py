@@ -99,13 +99,6 @@ class GroupWidget(QWidget):
         self.dragging = False
         self._area: str | None = None
         self._editor: QLineEdit | None = None
-        self._anim = QVariantAnimation(self)
-        self._anim.setDuration(160)
-        self._anim.setEasingCurve(QEasingCurve.Type.OutCubic)
-        self._anim.valueChanged.connect(self._on_anim)
-        self._anim.finished.connect(self._on_anim_finished)
-        self._anim_from = QRectF()
-        self._anim_to = QRectF()
         self._edit_cancel = False
         # 拖曳時整組拿起來（群組框與框內便利貼一起放大）
         self._tilt = 0.0
@@ -159,9 +152,6 @@ class GroupWidget(QWidget):
 
     def toggle_rect(self) -> QRectF:
         return QRectF(self.visual_width() - PAD - 22 + 6, (HEADER_H - 24) / 2, 24, 24)
-
-    def contains_center(self, rect: QRectF) -> bool:
-        return self.logical_rect().contains(rect.center())
 
     def apply_geometry(self) -> None:
         z = self.zoom
@@ -262,34 +252,6 @@ class GroupWidget(QWidget):
                 self.setGraphicsEffect(None)
         self.apply_geometry()
         self.update()
-
-    def animate_to(self, rect: QRectF) -> None:
-        """平滑地移動／縮放到指定範圍（資料立即更新為最終值）。"""
-        self._anim.stop()
-        self._anim_from = self.full_rect()
-        self._anim_to = QRectF(rect)
-        self._anim.setStartValue(0.0)
-        self._anim.setEndValue(1.0)
-        self._anim.start()
-
-    def _on_anim(self, t) -> None:
-        t = float(t)
-        a, b = self._anim_from, self._anim_to
-        g = self.group
-        g.x = a.x() + (b.x() - a.x()) * t
-        g.y = a.y() + (b.y() - a.y()) * t
-        g.width = a.width() + (b.width() - a.width()) * t
-        g.height = a.height() + (b.height() - a.height()) * t
-        self.apply_geometry()
-        self.update()
-
-    def _on_anim_finished(self) -> None:
-        b = self._anim_to
-        g = self.group
-        g.x, g.y, g.width, g.height = b.x(), b.y(), b.width(), b.height()
-        self.apply_geometry()
-        self.board.refresh_group_counts()
-        self.board.update_extent()
 
     def set_zoom(self, zoom: float) -> None:
         self.zoom = zoom

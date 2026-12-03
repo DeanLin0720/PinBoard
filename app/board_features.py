@@ -42,12 +42,26 @@ DEFAULT_TEMPLATES = [
     {"name": "待辦清單", "type": "text", "title": "待辦", "body": "- [ ] \n- [ ] \n- [ ] ", "color": "yellow", "tags": ""},
     {"name": "會議紀錄", "type": "text", "title": "會議紀錄 {date}",
      "body": "**與會：**\n\n## 討論\n- \n\n## 決議\n- \n\n## 待辦\n- [ ] ", "color": "blue", "tags": "會議"},
+    {"name": "今日計畫", "type": "text", "title": "今日計畫 {date}",
+     "body": "最重要：\n- [ ] \n\n其他：\n- [ ] \n- [ ] \n\n備註：", "color": "orange", "tags": ""},
+    {"name": "購物清單", "type": "text", "title": "購物清單", "body": "- [ ] \n- [ ] \n- [ ] \n- [ ] ",
+     "color": "green", "tags": ""},
+    {"name": "點子", "type": "text", "title": "點子", "body": "想法：\n\n為什麼：\n\n下一步：\n- [ ] ",
+     "color": "purple", "tags": ""},
     {"name": "每週回顧", "type": "text", "title": "第 {week} 週回顧",
      "body": "## 完成\n- \n\n## 學到\n- \n\n## 下週\n- [ ] ", "color": "green", "tags": "回顧"},
     {"name": "今日日誌", "type": "text", "title": "{date}（{weekday}）",
      "body": "## 今天\n- \n\n## 想法\n- ", "color": "purple", "tags": "日誌"},
 ]
 _WEEKDAYS = "一二三四五六日"
+
+
+def load_templates(storage) -> list[dict]:
+    """範本清單（右鍵「從範本新增」與新增便利貼編輯框共用）。"""
+    t = storage.get_setting("templates")
+    if not isinstance(t, list):
+        t = [dict(x) for x in DEFAULT_TEMPLATES]
+    return t
 
 
 def template_values(now: datetime | None = None) -> dict:
@@ -2162,10 +2176,7 @@ class BoardFeatures:
 
     # ------------------------------------------------------------ 範本
     def templates(self) -> list[dict]:
-        t = self.storage.get_setting("templates")
-        if not isinstance(t, list):
-            t = [dict(x) for x in DEFAULT_TEMPLATES]
-        return t
+        return load_templates(self.storage)
 
     def _save_templates(self, items: list[dict]) -> None:
         self.storage.set_setting("templates", items)

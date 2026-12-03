@@ -493,15 +493,6 @@ class Board(BoardFeatures, QWidget):
         else:
             self.message.emit("已取消釘選")
 
-    def send_to_back(self, w: NoteWidget) -> None:
-        others = [o.note.z for o in self.notes.values() if o is not w]
-        bottom = min(others, default=w.note.z + 1)
-        if w.note.z >= bottom:
-            w.note.z = bottom - 1
-            self.storage.set_z(w.note.id, w.note.z)
-        w.lower()
-        self._lower_groups()
-
     # ================================================================== 便利貼拖曳
     def note_press(self, w: NoteWidget, e) -> None:
         self._finish_anim()
@@ -1748,7 +1739,6 @@ class Board(BoardFeatures, QWidget):
             "moved": False,
             "all_members": {gid: {w.note.id for w in self.group_members(o)}
                             for gid, o in self.groups.items()} if header else {},
-            "swap": None,
             "nest": None,
             "inside_parent": True,
             "snapshot": self._snapshot() if header else None,
@@ -1760,7 +1750,7 @@ class Board(BoardFeatures, QWidget):
                     o.lower()
 
     def _group_drop_target(self, g: GroupWidget, p: QPointF, orig: dict | None = None):
-        """拖曳群組到 p：回傳 (交換位置的群組, 要放進去成為子群組的群組)。
+        """拖曳群組到 p：回傳要放進去成為子群組的群組（沒有則 None）。
         orig：{群組 id: 範圍}，預覽中長大的群組用原本的範圍判斷。"""
         fam = {g.group.id} | {c.group.id for c in self.children_of(g)}
         orig = orig or {}
@@ -1768,18 +1758,17 @@ class Board(BoardFeatures, QWidget):
                 if o.group.id not in fam and not self._group_hidden(o)
                 and (orig[o.group.id] if o.group.id in orig else o.logical_rect()).contains(p)]
         if not hits:
-            return None, None
+            return None
         o = max(hits, key=lambda o: (self.parent_of(o) is not None, o.group.z, o.group.id))
         t = self.top_of(o)
         parent = self.parent_of(g)
         if t is parent:
-            return None, None                  # 在自己的上層群組裡移動：調整位置
-        on_header = o is t and p.y() <= t.group.y + GROUP_HEADER
-        if parent is None and on_header:
-            return t, None                     # 拖到另一個群組的標題列：交換位置
+            return None                        # 在自己的上層群組裡移動：調整位置
+        if parent is None and o is t and p.y() <= t.group.y + GROUP_HEADER:
+            return None                        # 拖到另一個群組的標題列：只是移動（重疊時讓開）
         if self.children_of(g) or t.collapsed:
-            return None, None                  # 只有一層：有子群組的群組不能再放進別的群組
-        return None, t
+            return None                        # 只有一層：有子群組的群組不能再放進別的群組
+        return t
 
     def group_drag_move(self, g: GroupWidget, e) -> None:
         d = self._gdrag
@@ -1825,19 +1814,16 @@ class Board(BoardFeatures, QWidget):
             orig = {}
             for _pos, rs in d.get("nest_orig", {}).values():
                 orig.update(rs)
-            swap, nest = self._group_drop_target(g, p, orig)
-            lit = swap or nest
-            old = d["swap"] or d["nest"]
-            if lit is not old:
+            nest = self._group_drop_target(g, p, orig)
+            old = d["nest"]
+            if nest is not old:
                 if old is not None:
                     old.set_highlight(False)
-                if lit is not None:
-                    lit.set_highlight(True)
-            d["swap"], d["nest"] = swap, nest
+                if nest is not None:
+                    nest.set_highlight(True)
+            d["nest"] = nest
             self._preview_nest(g, d, nest)
-            if swap is not None:
-                hint = f"放開以和「{swap.group.name}」交換位置"
-            elif nest is not None:
+            if nest is not None:
                 hint = f"放開以放進「{nest.group.name}」成為子群組"
             elif parent is not None and not d["inside_parent"]:
                 hint = f"放開以移出「{parent.group.name}」"
@@ -1856,18 +1842,14 @@ class Board(BoardFeatures, QWidget):
             self.link_layer.kick_gaps()
         self._lower_groups()
         if d:
-            for o in (d.get("swap"), d.get("nest")):
-                if o is not None:
-                    o.set_highlight(False)
+            if d.get("nest") is not None:
+                d["nest"].set_highlight(False)
             self._show_merge_hint(None)
         if not d or not d["moved"]:
             return
         nest = d.get("nest")
         if nest is None or nest.group.id not in self.groups or nest.group.id != d.get("nest_prev"):
             self._restore_nest_preview(d)
-        if d.get("swap") is not None and d["swap"].group.id in self.groups:
-            self._swap_groups(g, d["swap"], d)
-            return
         gr = g.group
         self.storage.update_group(gr.id, x=gr.x, y=gr.y, width=gr.width, height=gr.height)
         for cid in d.get("kids", ()):
@@ -1972,40 +1954,6 @@ class Board(BoardFeatures, QWidget):
                            "text": "已復原群組的位置"})
         self.refresh_group_counts()
         self.undoable.emit(text)
-
-    def _swap_groups(self, g: GroupWidget, other: GroupWidget, d: dict) -> None:
-        """拖曳中的群組 g 與 other 交換位置（各自的便利貼與子群組一起移動）。"""
-        x0, y0 = d["rect"][0], d["rect"][1]            # g 拖曳前的位置
-        gr = g.group
-        self.storage.update_group(gr.id, x=gr.x, y=gr.y)
-        self.storage.update_positions([(i, self.notes[i].note.x, self.notes[i].note.y)
-                                       for i in d["items"] if i in self.notes])
-        members = {gid: set(ids) for gid, ids in d["all_members"].items()}
-        gid, oid = g.group.id, other.group.id
-        note_pos = {}
-        group_rects = {}
-
-        def move(gw, ids, nx, ny):
-            r = gw.full_rect()
-            dx, dy = nx - r.x(), ny - r.y()
-            group_rects[gw.group.id] = r.translated(dx, dy)
-            for c in self.children_of(gw):
-                group_rects[c.group.id] = c.full_rect().translated(dx, dy)
-            for i in ids:
-                w = self.notes.get(i)
-                if w is not None:
-                    note_pos[i] = (w.note.x + dx, w.note.y + dy)
-
-        tx, ty = other.group.x, other.group.y
-        mine = set(d["items"])
-        move(g, mine, tx, ty)
-        move(other, {w.note.id for w in self.all_members(other)} - mine, x0, y0)
-        self.settle(first=[("g", gid), ("g", oid)], members=members,
-                    group_rects=group_rects, note_pos=note_pos)
-        if d.get("snapshot"):
-            self._undo.append({"kind": "arrange", "snapshot": d["snapshot"], "created": [],
-                               "text": "已復原交換前的位置"})
-        self.undoable.emit(f"已交換「{g.group.name}」與「{other.group.name}」的位置")
 
     def new_group(self) -> None:
         """有選取便利貼時，建立剛好框住它們的群組（都在同一個群組裡時建立子群組）；否則在畫面中央建立空群組。"""
@@ -3304,8 +3252,6 @@ class Board(BoardFeatures, QWidget):
         # ── 較少用：收進「更多」
         more = theme.dark_menu(menu, "更多")
         more.setIcon(icons.icon("more", dim))
-        act_top = more.addAction(icons.icon("to-top", dim), "移到最上層")
-        act_bottom = more.addAction(icons.icon("to-bottom", dim), "移到最下層")
         boards = [bd for bd in self.storage.all_boards() if bd.id != self.storage.board_id]
         move_acts = {}
         if boards:
@@ -3425,12 +3371,6 @@ class Board(BoardFeatures, QWidget):
             self.remove_preview(w)
         elif act_preview is not None and chosen is act_preview:
             self.toggle_preview(previews, hide=not hidden)
-        elif chosen is act_top:
-            for t in sorted(targets, key=lambda t: t.note.z):
-                self.bring_to_front(t)
-        elif chosen is act_bottom:
-            for t in sorted(targets, key=lambda t: t.note.z, reverse=True):
-                self.send_to_back(t)
         elif chosen is act_delete:
             self.delete_notes([t.note.id for t in targets])
 

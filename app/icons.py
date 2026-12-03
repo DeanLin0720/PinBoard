@@ -43,8 +43,6 @@ _SHAPES: dict[str, str] = {
         '<circle cx="12" cy="12" r="9"/><circle cx="8" cy="10" r="1"/>'
         '<circle cx="12" cy="7.5" r="1"/><circle cx="16" cy="10" r="1"/>'
     ),
-    "to-top": '<path d="M5 3h14"/><path d="m18 13-6-6-6 6"/><path d="M12 7v14"/>',
-    "to-bottom": '<path d="M19 21H5"/><path d="m6 11 6 6 6-6"/><path d="M12 17V3"/>',
     "trash": (
         '<path d="M3 6h18"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6"/>'
         '<path d="M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/>'

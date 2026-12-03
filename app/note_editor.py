@@ -18,14 +18,6 @@ from . import theme
 from .clipboard import IMAGE_FILTER, is_image_file, is_url
 
 
-# 文字便利貼模板：(名稱, 標題, 內文)
-TEXT_TEMPLATES = [
-    ("待辦清單", "待辦清單", "- [ ] \n- [ ] \n- [ ] "),
-    ("會議紀錄", "會議紀錄","日期：\n與會者：\n\n議題：\n\n決議：\n\n後續待辦：\n- [ ] "),
-    ("今日計畫", "今日計畫", "最重要：\n- [ ] \n\n其他：\n- [ ] \n- [ ] \n\n備註："),
-    ("購物清單", "購物清單", "- [ ] \n- [ ] \n- [ ] \n- [ ] "),
-    ("點子", "點子", "想法：\n\n為什麼：\n\n下一步：\n- [ ] "),
-]
 CHECK_PREFIX = "- [ ] "
 
 
@@ -189,21 +181,26 @@ class NoteEditor(QDialog):
             check_btn.clicked.connect(self._toggle_check_lines)
             tools.addWidget(check_btn)
             if not note:
-                sep = QLabel("範本")
-                sep.setObjectName("fieldLabel")
-                tools.addSpacing(8)
-                tools.addWidget(sep)
-                for name, title, body in TEXT_TEMPLATES:
-                    b = QPushButton(name)
-                    b.setObjectName("chipButton")
-                    b.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-                    b.clicked.connect(lambda _=False, t=title, bd=body: self._apply_template(t, bd))
-                    tools.addWidget(b)
+                # 範本與右鍵「從範本新增」是同一份清單（右鍵便利貼「存成範本…」新增的也會出現）
+                from .board_features import load_templates
+                tpls = [t for t in load_templates(storage) if t.get("type", "text") == "text"]
+                if tpls:
+                    tb = QPushButton("範本")
+                    tb.setObjectName("chipButton")
+                    tb.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+                    tm = theme.dark_menu(tb)
+                    for t in tpls:
+                        tm.addAction(t.get("name", "範本")).triggered.connect(
+                            lambda _=False, t=t: self._apply_template(t))
+                    tb.setMenu(tm)
+                    tools.addSpacing(8)
+                    tools.addWidget(tb)
             tools.addStretch(1)
             root.addLayout(tools)
             sc = QShortcut(QKeySequence("Ctrl+L"), self)
             sc.activated.connect(self._toggle_check_lines)
             self._template_body = ""
+            self._template_title = ""
         elif note_type == "link":
             self.title_edit.setPlaceholderText("留空則使用網域名稱")
             root.addSpacing(4)
@@ -406,15 +403,25 @@ class NoteEditor(QDialog):
             if not self.title_edit.text().strip():
                 self.title_edit.setText(Path(file).stem)
 
-    def _apply_template(self, title: str, body: str) -> None:
+    def _apply_template(self, t: dict) -> None:
+        from .board_features import fill_template, template_values
+        vals = template_values()
+        title, body = fill_template(t.get("title", ""), vals), fill_template(t.get("body", ""), vals)
         cur = self.body_edit.toPlainText()
         if cur.strip() and cur != self._template_body:
-            # 已經有自己輸入的內容：模板加在後面
+            # 已經有自己輸入的內容：範本加在後面
             body = cur.rstrip("\n") + "\n\n" + body
-        if not self.title_edit.text().strip() or self.title_edit.text() in [t[1] for t in TEXT_TEMPLATES]:
+        if not self.title_edit.text().strip() or self.title_edit.text() == self._template_title:
             self.title_edit.setText(title)
+            self._template_title = title
         self.body_edit.setPlainText(body)
         self._template_body = body
+        if t.get("tags") and not self.tags_edit.text().strip():
+            self.tags_edit.setText(", ".join(x for x in t["tags"].split(",") if x))
+        if t.get("color"):
+            for btn in self.color_group.buttons():
+                if isinstance(btn, ColorDot) and btn.color_name == t["color"]:
+                    btn.setChecked(True)
         # 游標放到第一個空的勾選項目或第一個「：」後面
         doc = self.body_edit.document()
         target = len(body)

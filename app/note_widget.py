@@ -1083,9 +1083,6 @@ class NoteWidget(QWidget):
             p.drawPixmap(r, pm, QRectF(src.x() * dpr, src.y() * dpr, src.width() * dpr, src.height() * dpr))
         p.end()
 
-    def drop_render_cache(self) -> None:
-        self._render_cache = None
-
     def _render(self, p: QPainter) -> None:
         f = _Fonts.get()
         c = theme.note_colors(self.note.color)

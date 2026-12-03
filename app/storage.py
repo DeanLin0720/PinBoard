@@ -354,10 +354,6 @@ class Storage:
                               (self.board_id,)).fetchone()[0]
         return int(v) if v is not None else 0
 
-    def min_z(self) -> int:
-        v = self.conn.execute("SELECT MIN(z) FROM notes WHERE deleted = 0").fetchone()[0]
-        return int(v) if v is not None else 0
-
     def add_note(self, type: str, title: str = "", body: str = "", color: str = "yellow",
                  image_path: str | None = None, x: float = 0.0, y: float = 0.0,
                  width: float = 240.0, z: int | None = None) -> Note:

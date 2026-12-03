@@ -98,9 +98,6 @@ class PreviewFetcher(QObject):
         self.nam.setTransferTimeout(TIMEOUT_MS)
         self._pending: set = set()
 
-    def is_pending(self, key) -> bool:
-        return key in self._pending
-
     def _request(self, url: QUrl, referer: str = "") -> QNetworkReply:
         req = QNetworkRequest(url)
         req.setHeader(QNetworkRequest.KnownHeaders.UserAgentHeader, USER_AGENT)
