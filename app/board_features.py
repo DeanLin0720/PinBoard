@@ -1455,6 +1455,104 @@ class BoardFeatures:
         self.storage.set_archived(entry["notes"], False)
         self._bring_back(entry["notes"], "已復原：取消封存 {n} 張便利貼")
 
+    def archive_group(self, g) -> None:
+        """封存群組：連同子群組與裡面的便利貼一起收起來，取回時一起回來。"""
+        self._finish_anim()
+        snapshot = self._snapshot()
+        root, parent = g.group.id, self.parent_of(g)
+        gids = [root] + [c.group.id for c in self.children_of(g)]
+        ids = [w.note.id for w in self.all_members(g)]
+        self.storage.archive_group(root, gids, ids)
+        for i in gids:
+            self._collapsed_hidden.pop(i, None)         # 資料檔裡的記錄留著，取回時維持收合
+        for w in [self.notes.pop(i) for i in ids] + [self.groups.pop(i) for i in gids]:
+            w.hide()
+            w.deleteLater()
+        self.selection -= set(ids)
+        if self.selected_group in gids:
+            self.selected_group = None
+        if parent is not None and not parent.collapsed:
+            self.relayout_groups([parent])
+        self._undo.append({"kind": "archive_group", "group": root, "snapshot": snapshot})
+        self._notes_changed()
+        extra = f"與 {len(ids)} 張便利貼" if ids else ""
+        self.undoable.emit(f"已封存群組「{g.group.name or '未命名群組'}」{extra}（空白處右鍵「封存」可取回）")
+
+    def unarchive_group(self, root: int, snapshot: dict | None = None) -> None:
+        """取回封存的群組，放回原位置，重疊時自動讓開。snapshot：復原封存時回到當時的位置。"""
+        self._finish_anim()
+        gids, ids = self.storage.unarchive_group(root)
+        if not gids:
+            return
+        pid = self.storage.get_group(root).parent_id
+        parent = self.groups.get(pid) if pid is not None else None
+        if parent is not None and self.parent_of(parent) is not None:
+            parent = None                               # 上層群組自己變成子群組了（只有一層）
+        if parent is not None and parent.collapsed:
+            self.expand_group(parent)
+            self._finish_anim()
+        if pid is not None and parent is None:
+            self.storage.update_group(root, parent_id=None)
+        # 先記下其他群組的成員：取回的群組可能蓋到它們
+        members = {gid: {w.note.id for w in ws} for gid, ws in self._members_map().items()}
+        notes = [n for i in ids if i not in self.notes
+                 and (n := self.storage.get_note(i)) is not None and not n.deleted]
+        ids = {n.id for n in notes}
+        for gid in gids:
+            o = self._make_group(self.storage.get_group(gid))
+            if o.collapsed:
+                self._collapsed_hidden[gid] = ids & {int(x) for x in o.group.hidden_ids.split(",") if x}
+        for n in notes:
+            self._make_widget(n)
+        g = self.groups[root]
+        self._sync_group_visibility()
+        self._restack()
+        if snapshot is not None:
+            self._restore_snapshot(snapshot)
+        else:
+            if parent is not None and not parent.full_rect().contains(g.full_rect().center()):
+                from .board import GROUP_PAD
+                # 上層群組搬走了：跟過去，放在它的內容下面
+                self.link_layer.segments()              # 記下兩端位置，調整過的路線才會跟著平移
+                p, gr = parent.group, g.group
+                dx, dy = p.x + GROUP_PAD - gr.x, p.y + p.height - gr.y
+                gr.x, gr.y = gr.x + dx, gr.y + dy
+                g.apply_geometry()
+                self.storage.update_group(root, x=gr.x, y=gr.y)
+                for i in ids:
+                    w = self.notes[i]
+                    w.note.x, w.note.y = w.note.x + dx, w.note.y + dy
+                    w.apply_position()
+                self.storage.update_positions([(i, self.notes[i].note.x, self.notes[i].note.y) for i in ids])
+            rest = set(ids)
+            if not g.collapsed:
+                for c in self.children_of(g):
+                    r = c.full_rect()
+                    mine = self._collapsed_hidden[c.group.id] if c.collapsed else \
+                        {i for i in rest if r.contains(self.notes[i].logical_rect().center())}
+                    members[c.group.id] = set(mine)
+                    rest -= mine
+            members[root] = rest
+            if parent is not None:
+                members.setdefault(parent.group.id, set())
+                self.relayout_groups([parent], members=members)
+            else:
+                self.settle(last=[("g", root)], members=members)
+            self._finish_anim()
+        self._notes_changed()
+        self.set_selection(set())
+        self.select_group(root)
+        self.view.ensure_note_visible(g)
+        name = g.group.name or "未命名群組"
+        self.message.emit(f"已復原：取消封存群組「{name}」" if snapshot is not None else f"已取回群組「{name}」")
+
+    def trash_archived_group(self, root: int) -> int:
+        """把封存的群組刪除，裡面的便利貼移到垃圾桶。回傳便利貼張數。"""
+        gids, ids = self.storage.unarchive_group(root)
+        self.storage.soft_delete(ids)
+        self.storage.set_group_deleted(gids, True)
+        return len(ids)
+
     def open_archive(self) -> None:
         from .trash_dialog import TrashDialog
         TrashDialog(self, mode="archive").exec()

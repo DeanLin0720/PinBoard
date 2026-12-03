@@ -1572,13 +1572,8 @@ class Board(BoardFeatures, QWidget):
         return out
 
     def refresh_group_counts(self) -> None:
-        counts = {gid: 0 for gid in self.groups}
-        for w in self.notes.values():
-            if self._is_collapsed_hidden(w.note.id):
-                continue
-            g = self._group_at(w.logical_rect().center())
-            if g is not None:
-                counts[g.group.id] += 1
+        members = self._members_map()
+        counts = {gid: len(members.get(gid, ())) for gid in self.groups}
         for gid, ids in self._collapsed_hidden.items():
             if gid in counts:
                 counts[gid] = len([i for i in ids if i in self.notes])
@@ -2431,7 +2426,7 @@ class Board(BoardFeatures, QWidget):
         menu.addMenu(look)
         menu.addSeparator()
 
-        archive_n = len(self.storage.archived_notes())
+        archive_n = len(self.storage.archived_notes()) + len(self.storage.archived_groups())
         act_archive = menu.addAction(icons.icon("archive", dim), f"封存（{archive_n}）…")
         trash_n = len(self.storage.deleted_notes())
         act_trash = menu.addAction(icons.icon("trash", dim), f"垃圾桶（{trash_n}）…")
@@ -3195,6 +3190,8 @@ class Board(BoardFeatures, QWidget):
             self._undo_created(entry)
         elif kind == "archive":
             self._undo_archive(entry)
+        elif kind == "archive_group":
+            self.unarchive_group(entry["group"], entry["snapshot"])
         elif kind == "link_route":
             self._undo_link_route(entry)
         elif kind == "note_body":
@@ -3482,6 +3479,7 @@ class Board(BoardFeatures, QWidget):
         act_select = menu.addAction(icons.icon("group", dim), "選取群組內便利貼")
         act_gmd = menu.addAction(icons.icon("copy", dim), "複製成 Markdown")
         menu.addSeparator()
+        act_archive = menu.addAction(icons.icon("archive", dim), "封存群組與其中的便利貼")
         act_remove = menu.addAction(icons.icon("x", dim), "移除群組（保留便利貼）")
         act_delete_all = menu.addAction(icons.icon("trash", "#E06C6C"), "刪除群組與其中的便利貼")
         chosen = menu.exec(global_pos)
@@ -3515,6 +3513,8 @@ class Board(BoardFeatures, QWidget):
                 self.remove_link(lid)
         elif chosen is act_select:
             self.set_selection({w.note.id for w in self.all_members(g) if not w.isHidden()})
+        elif chosen is act_archive:
+            self.archive_group(g)
         elif chosen is act_remove:
             self.remove_group(g)
         elif chosen is act_delete_all:

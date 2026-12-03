@@ -56,7 +56,9 @@ CREATE TABLE IF NOT EXISTS groups (
     collapsed   INTEGER NOT NULL DEFAULT 0,  -- 群組是否收合
     board_id    INTEGER NOT NULL DEFAULT 1,  -- 所屬佈告欄
     parent_id   INTEGER,                     -- 子群組：所屬的上層群組（只有一層）
-    hidden_ids  TEXT NOT NULL DEFAULT ''     -- 收合時藏起來的便利貼 id（逗號分隔）
+    hidden_ids  TEXT NOT NULL DEFAULT '',    -- 收合時藏起來的便利貼 id（逗號分隔）
+    archived    INTEGER NOT NULL DEFAULT 0,  -- 封存：一起封存的最上層群組 id（0 = 沒有封存）
+    archived_ids TEXT NOT NULL DEFAULT ''    -- 跟著這個群組一起封存的便利貼 id（逗號分隔）
 );
 
 CREATE TABLE IF NOT EXISTS boards (
@@ -157,6 +159,8 @@ class Group:
     board_id: int = 1
     parent_id: int | None = None
     hidden_ids: str = ""
+    archived: int = 0
+    archived_ids: str = ""
 
 
 @dataclass
@@ -266,6 +270,10 @@ class Storage:
             self.conn.execute("ALTER TABLE groups ADD COLUMN parent_id INTEGER")
         if "hidden_ids" not in cols:
             self.conn.execute("ALTER TABLE groups ADD COLUMN hidden_ids TEXT NOT NULL DEFAULT ''")
+        if "archived" not in cols:
+            self.conn.execute("ALTER TABLE groups ADD COLUMN archived INTEGER NOT NULL DEFAULT 0")
+        if "archived_ids" not in cols:
+            self.conn.execute("ALTER TABLE groups ADD COLUMN archived_ids TEXT NOT NULL DEFAULT ''")
         cols = {r[1] for r in self.conn.execute("PRAGMA table_info(links)")}
         for name in ("src_kind", "dst_kind"):
             if name not in cols:
@@ -293,11 +301,12 @@ class Storage:
         return [self._to_note(r) for r in rows]
 
     def archived_notes(self) -> list[Note]:
-        """目前佈告欄封存的便利貼（最近封存的在前）。"""
+        """目前佈告欄單獨封存的便利貼（最近封存的在前；跟著群組封存的不算）。"""
         rows = self.conn.execute(
             "SELECT * FROM notes WHERE deleted = 0 AND archived = 1 AND board_id = ?"
             " ORDER BY updated_at DESC, id DESC", (self.board_id,)).fetchall()
-        return [self._to_note(r) for r in rows]
+        grouped = {i for g in self.archived_groups() for i in self.archived_members(g)}
+        return [self._to_note(r) for r in rows if r["id"] not in grouped]
 
     def set_archived(self, ids: Iterable[int], archived: bool) -> None:
         ts = now_iso()
@@ -433,9 +442,45 @@ class Storage:
 
     # ------------------------------------------------------------ groups
     def all_groups(self) -> list[Group]:
-        rows = self.conn.execute("SELECT * FROM groups WHERE deleted = 0 AND board_id = ? ORDER BY z, id",
-                                 (self.board_id,)).fetchall()
+        rows = self.conn.execute("SELECT * FROM groups WHERE deleted = 0 AND archived = 0 AND board_id = ?"
+                                 " ORDER BY z, id", (self.board_id,)).fetchall()
         return [Group(**dict(r)) for r in rows]
+
+    def archived_groups(self) -> list[Group]:
+        """目前佈告欄封存的群組（最近封存的在前；一起封存的子群組不另外列出）。"""
+        rows = self.conn.execute("SELECT * FROM groups WHERE deleted = 0 AND archived = id AND board_id = ?"
+                                 " ORDER BY updated_at DESC, id DESC", (self.board_id,)).fetchall()
+        return [Group(**dict(r)) for r in rows]
+
+    @staticmethod
+    def archived_members(g: Group) -> list[int]:
+        return [int(x) for x in g.archived_ids.split(",") if x]
+
+    def archive_group(self, root: int, group_ids: Iterable[int], note_ids: Iterable[int]) -> None:
+        """封存群組：子群組與裡面的便利貼一起封存，取回時一起回來。"""
+        ts = now_iso()
+        note_ids = sorted(note_ids)
+        self.conn.executemany("UPDATE groups SET archived = ?, updated_at = ? WHERE id = ?",
+                              [(root, ts, g) for g in group_ids])
+        self.conn.execute("UPDATE groups SET archived_ids = ? WHERE id = ?",
+                          (",".join(map(str, note_ids)), root))
+        self.conn.executemany("UPDATE notes SET archived = 1, updated_at = ? WHERE id = ?",
+                              [(ts, i) for i in note_ids])
+        self.conn.commit()
+
+    def unarchive_group(self, root: int) -> tuple[list[int], list[int]]:
+        """取消封存，回傳 (群組 id, 便利貼 id)；已經不在封存裡就回傳空的。"""
+        g = self.get_group(root)
+        if g is None or g.deleted or g.archived != root:
+            return [], []
+        gids = [r[0] for r in self.conn.execute("SELECT id FROM groups WHERE archived = ? AND deleted = 0", (root,))]
+        ids = self.archived_members(g)
+        ts = now_iso()
+        self.conn.execute("UPDATE groups SET archived = 0, archived_ids = '', updated_at = ? WHERE archived = ?",
+                          (ts, root))
+        self.conn.executemany("UPDATE notes SET archived = 0, updated_at = ? WHERE id = ?", [(ts, i) for i in ids])
+        self.conn.commit()
+        return gids, ids
 
     def get_group(self, group_id: int) -> Group | None:
         row = self.conn.execute("SELECT * FROM groups WHERE id = ?", (group_id,)).fetchone()
