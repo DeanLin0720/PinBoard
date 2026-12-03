@@ -166,37 +166,14 @@ class NoteEditor(QDialog):
             self.body_edit.setMinimumHeight(170)
             self.body_edit.setTabChangesFocus(True)
             self.body_edit.installEventFilter(self)
-            root.addWidget(self.body_edit)
             self.title_edit.setPlaceholderText("便利貼標題")
             self.body_edit.setPlaceholderText(
-                "輸入內容…\n「- [ ] 」勾選項目　「- 」項目符號　「1. 」編號　「# 」標題　「> 」引用\n"
-                "**粗體**　*斜體*　~~刪除線~~　==螢光標記==　`程式碼`　[文字](網址)　``` 程式碼區塊\n"
-                "Ctrl+B 粗體　Ctrl+I 斜體　Ctrl+K 連結　Ctrl+Shift+H 螢光　Tab／Shift+Tab 縮排")
-            tools = QHBoxLayout()
-            tools.setSpacing(6)
-            check_btn = QPushButton("☑ 勾選項目")
-            check_btn.setObjectName("chipButton")
-            check_btn.setToolTip("把目前這行（或選取的多行）變成勾選項目，再按一次取消（Ctrl+L）")
-            check_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-            check_btn.clicked.connect(self._toggle_check_lines)
-            tools.addWidget(check_btn)
-            if not note:
-                # 範本與右鍵「從範本新增」是同一份清單（右鍵便利貼「存成範本…」新增的也會出現）
-                from .board_features import load_templates
-                tpls = [t for t in load_templates(storage) if t.get("type", "text") == "text"]
-                if tpls:
-                    tb = QPushButton("範本")
-                    tb.setObjectName("chipButton")
-                    tb.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-                    tm = theme.dark_menu(tb)
-                    for t in tpls:
-                        tm.addAction(t.get("name", "範本")).triggered.connect(
-                            lambda _=False, t=t: self._apply_template(t))
-                    tb.setMenu(tm)
-                    tools.addSpacing(8)
-                    tools.addWidget(tb)
-            tools.addStretch(1)
-            root.addLayout(tools)
+                "輸入內容…\n用上方按鈕或快捷鍵設定格式，也可以直接輸入 **粗體**、- [ ] 勾選項目、1. 編號等記號")
+            root.addWidget(self._build_format_bar(storage, note))
+            root.addWidget(self.body_edit)
+            self.body_edit.cursorPositionChanged.connect(self._update_format_state)
+            self.body_edit.selectionChanged.connect(self._update_format_state)
+            self._update_format_state()
             sc = QShortcut(QKeySequence("Ctrl+L"), self)
             sc.activated.connect(self._toggle_check_lines)
             self._template_body = ""
@@ -434,42 +411,258 @@ class NoteEditor(QDialog):
         self.body_edit.setTextCursor(cursor)
         self.body_edit.setFocus()
 
+    # ---------------------------------------------------------------- 格式工具列
+    # (鍵, 顯示文字, 說明, 字型樣式)
+    _INLINE_BTNS = [
+        ("bold", "B", "粗體（Ctrl+B）", "bold"),
+        ("italic", "I", "斜體（Ctrl+I）", "italic"),
+        ("strike", "S", "刪除線（Ctrl+Shift+X）", "strike"),
+        ("mark", "@fmt-mark", "螢光標記（Ctrl+Shift+H）", ""),
+        ("code", "@fmt-code", "程式碼（選取多行時變成程式碼區塊）", ""),
+        ("link", "@link", "連結（Ctrl+K）", ""),
+    ]
+    _LINE_BTNS = [
+        ("check", "@fmt-check", "勾選項目（Ctrl+L）"),
+        ("bullet", "@fmt-bullet", "項目符號"),
+        ("number", "@fmt-number", "編號清單"),
+        ("heading", "T", "標題"),
+        ("quote", "@fmt-quote", "引用"),
+    ]
+    _MARKS = {"bold": "**", "italic": "*", "strike": "~~", "mark": "==", "code": "`"}
+
+    def _build_format_bar(self, storage, note) -> QWidget:
+        from PySide6.QtGui import QFont
+        from PySide6.QtWidgets import QFrame, QToolButton
+        bar = QWidget()
+        bar.setObjectName("fmtBar")
+        bar.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        lay = QHBoxLayout(bar)
+        lay.setContentsMargins(4, 3, 4, 3)
+        lay.setSpacing(2)
+        self._fmt_buttons: dict[str, QToolButton] = {}
+
+        def make(key: str, text: str, tip: str, style: str = "") -> QToolButton:
+            b = QToolButton()
+            b.setObjectName("fmtButton")
+            if text.startswith("@"):
+                from . import icons
+                b.setIcon(icons.icon(text[1:], theme.hx("#C3C7CF"), 16))
+                b.setIconSize(QSize(16, 16))
+            else:
+                b.setText(text)
+            b.setToolTip(tip)
+            b.setCheckable(True)
+            b.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+            b.setCursor(Qt.CursorShape.PointingHandCursor)
+            f = QFont(b.font())
+            f.setPixelSize(13)
+            if style == "bold":
+                f.setBold(True)
+            elif style == "italic":
+                f.setItalic(True)
+                f.setFamily("Georgia")
+            elif style == "strike":
+                f.setStrikeOut(True)
+            elif style == "head":
+                f.setBold(True)
+                f.setPixelSize(14)
+            b.setFont(f)
+            b.clicked.connect(lambda _=False, k=key: self._format_action(k))
+            self._fmt_buttons[key] = b
+            lay.addWidget(b)
+            return b
+
+        def sep():
+            line = QFrame()
+            line.setObjectName("fmtSep")
+            line.setFixedSize(1, 18)
+            lay.addSpacing(4)
+            lay.addWidget(line)
+            lay.addSpacing(4)
+
+        for key, text, tip, style in self._INLINE_BTNS:
+            make(key, text, tip, style)
+        sep()
+        for key, text, tip in self._LINE_BTNS:
+            make(key, text, tip, "head" if key == "heading" else "")
+        lay.addStretch(1)
+        if not note:
+            # 範本與右鍵「從範本新增」是同一份清單（右鍵便利貼「存成範本…」新增的也會出現）
+            from .board_features import load_templates
+            tpls = [t for t in load_templates(storage) if t.get("type", "text") == "text"]
+            if tpls:
+                tb = QPushButton("範本")
+                tb.setObjectName("chipButton")
+                tb.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+                tm = theme.dark_menu(tb)
+                for t in tpls:
+                    tm.addAction(t.get("name", "範本")).triggered.connect(
+                        lambda _=False, t=t: self._apply_template(t))
+                tb.setMenu(tm)
+                lay.addWidget(tb)
+        return bar
+
+    def _format_action(self, key: str) -> None:
+        if key in self._MARKS:
+            c = self.body_edit.textCursor()
+            if key == "code" and c.hasSelection() and "\u2029" in c.selectedText():
+                self._toggle_code_block()
+            else:
+                self._wrap_selection(self._MARKS[key])
+        elif key == "link":
+            self._insert_link()
+        elif key == "check":
+            self._toggle_check_lines()
+        else:
+            self._toggle_line_kind(key)
+        self.body_edit.setFocus()
+        self._update_format_state()
+
+    def _inline_kinds_at(self) -> set[str]:
+        """游標（或選取範圍）所在的行內格式。"""
+        from .note_widget import INLINE_RE
+        c = self.body_edit.textCursor()
+        block = c.block()
+        base = block.position()
+        a = c.selectionStart() - base
+        b = c.selectionEnd() - base
+        if c.hasSelection() and self.body_edit.document().findBlock(c.selectionEnd()) != block:
+            return set()
+        kinds: set[str] = set()
+        names = {1: "code", 2: "bold", 3: "strike", 4: "link", 5: "italic", 7: "mark"}
+        for m in INLINE_RE.finditer(block.text()):
+            if m.start() <= a and b <= m.end() and (m.start() < a or c.hasSelection()) \
+                    and (b < m.end() or c.hasSelection()):
+                for g, name in names.items():
+                    if m.group(g):
+                        kinds.add(name)
+        return kinds
+
+    def _line_kind(self, text: str) -> str | None:
+        from .note_widget import BULLET_RE, CHECK_RE, HEADING_RE, NUM_RE, QUOTE_RE
+        if CHECK_RE.match(text):
+            return "check"
+        if NUM_RE.match(text):
+            return "number"
+        if BULLET_RE.match(text):
+            return "bullet"
+        if HEADING_RE.match(text):
+            return "heading"
+        if QUOTE_RE.match(text):
+            return "quote"
+        return None
+
+    def _update_format_state(self) -> None:
+        if self.body_edit is None or not hasattr(self, "_fmt_buttons"):
+            return
+        inline = self._inline_kinds_at()
+        line = self._line_kind(self.body_edit.textCursor().block().text())
+        for key, b in self._fmt_buttons.items():
+            b.setChecked(key in inline or key == line)
+
+    @staticmethod
+    def _strip_line_marker(text: str) -> tuple[str, str]:
+        """拆成 (縮排, 去掉清單／標題／引用記號後的內容)。"""
+        from .note_widget import BULLET_RE, CHECK_RE, HEADING_RE, NUM_RE, QUOTE_RE
+        if (m := CHECK_RE.match(text)):
+            return m.group(1), m.group(3)
+        if (m := NUM_RE.match(text)):
+            return m.group(1), m.group(3)
+        if (m := BULLET_RE.match(text)):
+            return m.group(1), m.group(2)
+        if (m := HEADING_RE.match(text)):
+            return "", m.group(2)
+        if (m := QUOTE_RE.match(text)):
+            return "", m.group(1)
+        lead = text[:len(text) - len(text.lstrip())]
+        return lead, text.lstrip()
+
+    def _selected_blocks(self):
+        c = self.body_edit.textCursor()
+        doc = self.body_edit.document()
+        first = doc.findBlock(c.selectionStart())
+        last = doc.findBlock(c.selectionEnd())
+        if c.hasSelection() and last != first and c.selectionEnd() == last.position():
+            last = last.previous()          # 選到下一行開頭不算那一行
+        blocks = [first]
+        while blocks[-1] != last and blocks[-1].next().isValid():
+            blocks.append(blocks[-1].next())
+        return blocks
+
+    def _toggle_line_kind(self, kind: str) -> None:
+        """把目前這行（或選取的多行）變成項目符號／編號／標題／引用；全部已是這種時取消。
+        原本是其他清單種類的行直接換掉記號。"""
+        ed = self.body_edit
+        blocks = self._selected_blocks()
+        multi = len(blocks) > 1
+        targets = [b for b in blocks if b.text().strip() or not multi]
+        if not targets:
+            return
+        remove = all(self._line_kind(b.text()) == kind for b in targets)
+        num = 1
+        c = ed.textCursor()
+        c.beginEditBlock()
+        for b in targets:
+            text = b.text()
+            lead, rest = self._strip_line_marker(text)
+            if remove:
+                new = lead + rest
+            elif kind == "check" and self._line_kind(text) == "check":
+                continue                    # 已經是勾選項目：保留勾選狀態
+            elif kind == "check":
+                new = f"{lead}{CHECK_PREFIX}{rest}"
+            elif kind == "bullet":
+                new = f"{lead}- {rest}"
+            elif kind == "number":
+                new = f"{lead}{num}. {rest}"
+                num += 1
+            elif kind == "heading":
+                new = f"## {rest}"
+            else:
+                new = f"> {rest}"
+            ec = QTextCursor(b)
+            ec.setPosition(b.position() + len(text), QTextCursor.MoveMode.KeepAnchor)
+            ec.insertText(new)
+        c.endEditBlock()
+        if multi:
+            sel = QTextCursor(ed.document())
+            sel.setPosition(blocks[0].position())
+            sel.setPosition(blocks[-1].position() + len(blocks[-1].text()), QTextCursor.MoveMode.KeepAnchor)
+            ed.setTextCursor(sel)
+        else:
+            c = ed.textCursor()
+            c.setPosition(blocks[0].position() + len(blocks[0].text()))
+            ed.setTextCursor(c)
+
+    def _toggle_code_block(self) -> None:
+        """選取多行時用 ``` 包成程式碼區塊；已經包住就拿掉。"""
+        ed = self.body_edit
+        blocks = self._selected_blocks()
+        first, last = blocks[0], blocks[-1]
+        prev, nxt = first.previous(), last.next()
+        c = QTextCursor(ed.document())
+        c.beginEditBlock()
+        if prev.isValid() and nxt.isValid() and prev.text().strip().startswith("```") \
+                and nxt.text().strip() == "```":
+            c.setPosition(last.position() + len(last.text()))
+            c.setPosition(nxt.position() + len(nxt.text()), QTextCursor.MoveMode.KeepAnchor)
+            c.removeSelectedText()
+            c.setPosition(prev.position())
+            c.setPosition(first.position(), QTextCursor.MoveMode.KeepAnchor)
+            c.removeSelectedText()
+        else:
+            c.setPosition(last.position() + len(last.text()))
+            c.insertText("\n```")
+            c.setPosition(first.position())
+            c.insertText("```\n")
+        c.endEditBlock()
+
     def _toggle_check_lines(self) -> None:
-        from .note_widget import CHECK_RE
         if self.body_edit is None:
             return
-        cursor = self.body_edit.textCursor()
-        doc = self.body_edit.document()
-        first = doc.findBlock(cursor.selectionStart()).blockNumber()
-        last = doc.findBlock(cursor.selectionEnd()).blockNumber()
-        blocks = [doc.findBlockByNumber(i) for i in range(first, last + 1)]
-        all_checks = all(CHECK_RE.match(b.text()) for b in blocks)
-        cursor.beginEditBlock()
-        for b in blocks:
-            text = b.text()
-            m = CHECK_RE.match(text)
-            if all_checks:
-                new = m.group(1) + m.group(3)
-            elif m:
-                continue
-            else:
-                stripped = text.lstrip()
-                for bullet in ("• ", "- ", "* ", "・"):
-                    if stripped.startswith(bullet):
-                        stripped = stripped[len(bullet):]
-                        break
-                new = text[:len(text) - len(text.lstrip())] + CHECK_PREFIX + stripped
-            c = self.body_edit.textCursor()
-            c.setPosition(b.position())
-            c.setPosition(b.position() + len(text), QTextCursor.MoveMode.KeepAnchor)
-            c.insertText(new)
-        cursor.endEditBlock()
-        if first == last:
-            c = self.body_edit.textCursor()
-            blk = doc.findBlockByNumber(first)
-            c.setPosition(blk.position() + len(blk.text()))
-            self.body_edit.setTextCursor(c)
+        self._toggle_line_kind("check")
         self.body_edit.setFocus()
+        self._update_format_state()
 
     def eventFilter(self, obj, event):  # noqa: N802
         if obj is self.body_edit and event.type() == QEvent.Type.KeyPress:
@@ -486,12 +679,19 @@ class NoteEditor(QDialog):
             elif ctrl and not mods & Qt.KeyboardModifier.AltModifier:
                 if key == Qt.Key.Key_B and not shift:
                     self._wrap_selection("**")
+                    self._update_format_state()
                     return True
                 if key == Qt.Key.Key_I and not shift:
                     self._wrap_selection("*")
+                    self._update_format_state()
                     return True
                 if key == Qt.Key.Key_H and shift:
                     self._wrap_selection("==")
+                    self._update_format_state()
+                    return True
+                if key == Qt.Key.Key_X and shift:
+                    self._wrap_selection("~~")
+                    self._update_format_state()
                     return True
                 if key == Qt.Key.Key_K and not shift:
                     self._insert_link()
@@ -511,6 +711,8 @@ class NoteEditor(QDialog):
         c = ed.textCursor()
         doc = ed.document()
         n = len(mark)
+        if not c.hasSelection() and self._unwrap_at_cursor(mark):
+            return
         c.beginEditBlock()
         if c.hasSelection():
             a, b = c.selectionStart(), c.selectionEnd()
@@ -543,6 +745,32 @@ class NoteEditor(QDialog):
             c.setPosition(c.position() - n)
         c.endEditBlock()
         ed.setTextCursor(c)
+
+    def _unwrap_at_cursor(self, mark: str) -> bool:
+        """沒有選取、游標在這種格式的文字裡時（像 Word）拿掉這段的格式。"""
+        from .note_widget import INLINE_RE
+        group = {"`": 1, "**": 2, "~~": 3, "*": 5, "==": 7}.get(mark)
+        if group is None:
+            return False
+        ed = self.body_edit
+        c = ed.textCursor()
+        block = c.block()
+        col = c.position() - block.position()
+        for m in INLINE_RE.finditer(block.text()):
+            if m.start() < col < m.end() and m.group(group):
+                n = 1 if group in (1, 5) else 2
+                tok = m.group(0)
+                base = block.position()
+                ec = QTextCursor(ed.document())
+                ec.beginEditBlock()
+                ec.setPosition(base + m.start())
+                ec.setPosition(base + m.end(), QTextCursor.MoveMode.KeepAnchor)
+                ec.insertText(tok[n:-n])
+                ec.endEditBlock()
+                c.setPosition(base + max(m.start(), min(col - n, m.end() - 2 * n)))
+                ed.setTextCursor(c)
+                return True
+        return False
 
     def _insert_link(self) -> None:
         """Ctrl+K：選取文字變成 [文字]()，選取網址變成 [](網址)，游標放在要填的地方。"""

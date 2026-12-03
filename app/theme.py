@@ -457,6 +457,16 @@ QPushButton#chipButton {
 QPushButton#chipButton:hover { background: #2C3038; color: #F1F2F5; border-color: #3A3F48; }
 QPushButton#chipButton:pressed { background: #1C1F24; }
 
+QWidget#fmtBar { background: #1D2026; border: 1px solid #2A2E35; border-radius: 8px; }
+QFrame#fmtSep { background: #2E323A; border: none; }
+QToolButton#fmtButton {
+    min-width: 24px; min-height: 22px; padding: 1px 4px; border-radius: 5px;
+    color: #C3C7CF; background: transparent; border: 1px solid transparent;
+}
+QToolButton#fmtButton:hover { background: #2C3038; color: #F1F2F5; }
+QToolButton#fmtButton:checked { background: #2D3139; color: #F1F2F5; border-color: #3A3F48; }
+QToolButton#fmtButton:pressed { background: #23262D; }
+
 QLineEdit, QPlainTextEdit, QTextEdit, QSpinBox {
     background: #1F2228; border: 1px solid #2A2E35; border-radius: 8px;
     color: #E6E7EB; padding: 6px 10px;

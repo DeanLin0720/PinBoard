@@ -119,6 +119,24 @@ _SHAPES: dict[str, str] = {
     ),
     "more": '<circle cx="5" cy="12" r="1"/><circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/>',
     "plus": '<path d="M12 5v14"/><path d="M5 12h14"/>',
+    # 編輯器格式工具列
+    "fmt-check": '<rect x="3.5" y="3.5" width="17" height="17" rx="3"/><path d="m8 12 3 3 5-6"/>',
+    "fmt-bullet": (
+        '<path d="M9 6h11"/><path d="M9 12h11"/><path d="M9 18h11"/>'
+        '<circle cx="4.5" cy="6" r="1"/><circle cx="4.5" cy="12" r="1"/><circle cx="4.5" cy="18" r="1"/>'
+    ),
+    "fmt-number": (
+        '<path d="M10 6h10"/><path d="M10 12h10"/><path d="M10 18h10"/>'
+        '<path d="M4 4.5 5.5 4v5"/><path d="M4 14.2a1.5 1.5 0 0 1 2.6 1.1L4 19h3"/>'
+    ),
+    "fmt-quote": (
+        '<path d="M4 5v14"/><path d="M9 7h11"/><path d="M9 12h11"/><path d="M9 17h7"/>'
+    ),
+    "fmt-code": '<path d="m8 7-5 5 5 5"/><path d="m16 7 5 5-5 5"/>',
+    "fmt-mark": (
+        '<path d="m9 11-5 5v3h3l5-5"/><path d="m9 11 6.5-6.5a2.12 2.12 0 0 1 3 3L12 14z"/>'
+        '<path d="M14 20h7"/>'
+    ),
     "external": (
         '<path d="M15 3h6v6"/><path d="M10 14 21 3"/>'
         '<path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/>'
