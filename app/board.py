@@ -2464,9 +2464,13 @@ class Board(BoardFeatures, QWidget):
             self.toggle_preview(previews, hide=not all_hidden)
             return
         if chosen is act_paste:
-            specs = specs_from_mime(QApplication.clipboard().mimeData(), self.storage)
+            at = QPointF(max(0.0, pos.x() - 20), max(0.0, pos.y() - 20))
+            mime, imported = self._import_packages(QApplication.clipboard().mimeData(), at)
+            specs = specs_from_mime(mime, self.storage) if mime is not None else []
             if specs:
-                self.add_specs(specs, QPointF(max(0.0, pos.x() - 20), max(0.0, pos.y() - 20)))
+                self.add_specs(specs, at)
+            elif imported or mime is None:
+                pass
             else:
                 self.message.emit("剪貼簿沒有可以貼上的內容")
         elif chosen is act_text:
@@ -2549,14 +2553,41 @@ class Board(BoardFeatures, QWidget):
             e.setDropAction(Qt.DropAction.MoveAction)
             e.accept()
             return
-        specs = specs_from_mime(e.mimeData(), self.storage)
-        if not specs:
-            self.message.emit("無法辨識拖入的內容")
-            e.ignore()
-            return
         pos = self.to_logical(e.position())
-        self.add_specs(specs, QPointF(max(0.0, pos.x() - 20), max(0.0, pos.y() - 20)))
+        at = QPointF(max(0.0, pos.x() - 20), max(0.0, pos.y() - 20))
+        mime, imported = self._import_packages(e.mimeData(), at)
+        if mime is None:                 # 全部都是匯出檔
+            e.acceptProposedAction()
+            return
+        specs = specs_from_mime(mime, self.storage)
+        if not specs:
+            if not imported:
+                self.message.emit("無法辨識拖入的內容")
+                e.ignore()
+                return
+        else:
+            self.add_specs(specs, at)
         e.acceptProposedAction()
+
+    def _import_packages(self, mime, pos: QPointF | None):
+        """拖入或貼上的檔案裡有 PinBoard 匯出檔（.pinboard）時直接匯入。
+        回傳 (其餘內容的 mime，全部都是匯出檔時為 None；是否匯入了東西)。"""
+        from .exchange import EXT
+        if mime is None or not mime.hasUrls():
+            return mime, False
+        urls = mime.urls()
+        pkgs = [u.toLocalFile() for u in urls if u.isLocalFile() and u.toLocalFile().lower().endswith(EXT)]
+        if not pkgs:
+            return mime, False
+        imported = False
+        for path in pkgs:
+            imported |= self.import_file(path, pos)
+        rest = [u for u in urls if not (u.isLocalFile() and u.toLocalFile().lower().endswith(EXT))]
+        if not rest:
+            return None, imported
+        m = QMimeData()
+        m.setUrls(rest)
+        return m, imported
 
     # ================================================================== 新增
     def spawn_position(self, width: float, height: float = 150.0) -> QPointF:
@@ -2818,9 +2849,13 @@ class Board(BoardFeatures, QWidget):
             self.add_specs(specs, pos)
 
     def paste_from_clipboard(self) -> None:
-        specs = specs_from_mime(QApplication.clipboard().mimeData(), self.storage)
+        mime, imported = self._import_packages(QApplication.clipboard().mimeData(), None)
+        if mime is None:
+            return
+        specs = specs_from_mime(mime, self.storage)
         if not specs:
-            self.message.emit("剪貼簿沒有可以貼上的內容")
+            if not imported:
+                self.message.emit("剪貼簿沒有可以貼上的內容")
             return
         self.add_specs(specs)
 
