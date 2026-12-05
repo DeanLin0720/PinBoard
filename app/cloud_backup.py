@@ -1,7 +1,7 @@
 """備份到 OneDrive：把最新的本機備份複製到電腦上的 OneDrive 資料夾，由 OneDrive 程式上傳。
 
 資料夾結構（每台電腦一個子資料夾，互不清理對方的備份）：
-    OneDrive\\應用程式\\PinBoard 備份\\<電腦名稱>\\
+    OneDrive\\應用程式\\PinBoard\\<電腦名稱>\\
         pinboard-日期時間.db      資料庫備份（與本機 backups\\ 同名）
         images\\                   images\\ 裡的圖片（檔名不會重複，只增不改）
         external\\                 只記路徑的圖片副本（原檔改了才重新複製）
@@ -21,7 +21,7 @@ import socket
 import sqlite3
 from pathlib import Path
 
-FOLDER_NAME = "PinBoard 備份"
+FOLDER_NAME = "PinBoard"
 MANIFEST = "external.json"
 
 
@@ -64,13 +64,13 @@ def apps_dir(root: Path) -> Path:
 
 
 def default_dir() -> Path | None:
-    """預設位置：OneDrive\\應用程式\\PinBoard 備份\\電腦名稱。"""
+    """預設位置：OneDrive\\應用程式\\PinBoard\\電腦名稱。"""
     root = detect_onedrive()
     return apps_dir(root) / FOLDER_NAME / device_name() if root else None
 
 
 def target_dir(storage) -> Path | None:
-    """備份要放的資料夾：使用者自選的，否則 OneDrive\\應用程式\\PinBoard 備份\\電腦名稱。"""
+    """備份要放的資料夾：使用者自選的，否則 OneDrive\\應用程式\\PinBoard\\電腦名稱。"""
     custom = storage.get_setting("cloud_backup_dir")
     return Path(custom) if custom else default_dir()
 
