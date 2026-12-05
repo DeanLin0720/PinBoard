@@ -334,6 +334,8 @@ class MainWindow(QMainWindow):
             return
         if due:
             self.board.backup_now(quiet=True)
+        elif self.board.cloud_backup_enabled() and self.board.cloud_backup_due(24):
+            self.board.start_cloud_backup(quiet=True)      # 剛開啟或上次沒成功：用最新的本機備份
 
     def _follow_system_theme(self) -> None:
         try:

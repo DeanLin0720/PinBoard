@@ -457,6 +457,7 @@ QPushButton#chipButton {
 QPushButton#chipButton:hover { background: #2C3038; color: #F1F2F5; border-color: #3A3F48; }
 QPushButton#chipButton:pressed { background: #1C1F24; }
 
+QFrame#cloudBox { background: #1D2026; border: 1px solid #2A2E35; border-radius: 8px; }
 QWidget#fmtBar { background: #1D2026; border: 1px solid #2A2E35; border-radius: 8px; }
 QFrame#fmtSep { background: #2E323A; border: none; }
 QToolButton#fmtButton {

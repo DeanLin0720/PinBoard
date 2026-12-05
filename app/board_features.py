@@ -1970,9 +1970,81 @@ class BoardFeatures:
         except Exception as ex:  # noqa: BLE001
             self.message.emit(f"備份失敗：{ex}")
             return None
+        cloud = self.cloud_backup_enabled() and self.start_cloud_backup(path, quiet=quiet)
         if not quiet:
-            self.message.emit(f"已備份到 backups\\{path.name}")
+            self.message.emit(f"已備份到 backups\\{path.name}" + ("，正在複製到 OneDrive…" if cloud else ""))
         return path
+
+    # ------------------------------------------------------------ OneDrive 備份
+    def cloud_backup_enabled(self) -> bool:
+        return bool(self.storage.get_setting("cloud_backup", False))
+
+    def cloud_backup_busy(self) -> bool:
+        return getattr(self, "_cloud_busy", False)
+
+    def cloud_backup_due(self, hours: float = 24.0) -> bool:
+        last = self.storage.get_setting("last_cloud_backup")
+        try:
+            return not last or datetime.now() - datetime.fromisoformat(last) >= timedelta(hours=hours)
+        except (TypeError, ValueError):
+            return True
+
+    def start_cloud_backup(self, db_path=None, quiet: bool = True) -> bool:
+        """把本機備份（預設最新一份）在背景複製到 OneDrive 資料夾。已在複製中或找不到資料夾時回傳 False。"""
+        import threading
+        from . import cloud_backup
+        if self.cloud_backup_busy():
+            return False
+        if not getattr(self, "_cloud_connected", False):
+            self.cloud_backup_done.connect(self._on_cloud_backup_done)
+            self._cloud_connected = True
+        dest = cloud_backup.target_dir(self.storage)
+        if dest is None:
+            self._cloud_failed("找不到 OneDrive 資料夾：請確認已安裝並登入 OneDrive，或在備份視窗選擇資料夾", quiet)
+            return False
+        if db_path is None:
+            backups = self.storage.list_backups()
+            db_path = backups[0] if backups else self.storage.backup(keep=self.backup_keep())
+        self._cloud_busy = True
+        keep, images = self.backup_keep(), self.storage.images_dir
+
+        def work():
+            try:
+                res = cloud_backup.copy_backup(db_path, images, dest, keep)
+            except Exception as ex:  # noqa: BLE001
+                res = ex
+            try:
+                self.cloud_backup_done.emit((res, quiet))     # 跨執行緒：排進主執行緒處理
+            except RuntimeError:
+                pass                                        # 程式已關閉
+
+        threading.Thread(target=work, daemon=True, name="onedrive-backup").start()
+        self.cloud_backup_state.emit()
+        return True
+
+    def _cloud_failed(self, text: str, quiet: bool) -> None:
+        prev = self.storage.get_setting("last_cloud_error")
+        self.storage.set_setting("last_cloud_error", text)
+        if not quiet or prev != text:       # 自動備份同樣的錯誤只提示一次
+            self.message.emit(f"OneDrive 備份失敗：{text}")
+        self.cloud_backup_state.emit()
+
+    def _on_cloud_backup_done(self, payload) -> None:
+        import sqlite3
+        from .storage import now_iso
+        res, quiet = payload
+        self._cloud_busy = False
+        try:
+            if isinstance(res, Exception):
+                self._cloud_failed(str(res), quiet)
+                return
+            self.storage.set_setting("last_cloud_backup", now_iso())
+            self.storage.set_setting("last_cloud_error", None)
+        except sqlite3.Error:
+            return                          # 資料庫已關閉（程式結束中）
+        if not quiet:
+            self.message.emit("已備份到 OneDrive")
+        self.cloud_backup_state.emit()
 
     def open_backups(self) -> None:
         from .backup_dialog import BackupDialog

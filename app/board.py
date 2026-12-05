@@ -97,6 +97,8 @@ class Board(BoardFeatures, QWidget):
     board_switched = Signal(int)       # 切換到另一個佈告欄
     boards_changed = Signal()          # 佈告欄清單或各佈告欄張數改變
     message = Signal(str)
+    cloud_backup_done = Signal(object)   # 背景 OneDrive 備份完成 (結果或例外, quiet)
+    cloud_backup_state = Signal()        # OneDrive 備份狀態改變（備份視窗更新）
     theme_changed = Signal(str)        # 切換深色／淺色主題
 
     def __init__(self, storage: Storage, view: "BoardView"):
@@ -2132,7 +2134,12 @@ class Board(BoardFeatures, QWidget):
         self.update_extent()
         self._emit_counts()
         name = g.group.name or "未命名群組"
-        extra = f"與 {len(note_ids)} 張便利貼" if note_ids else ""
+        parts = []
+        if with_notes and len(gids) > 1:
+            parts.append(f"{len(gids) - 1} 個子群組")
+        if note_ids:
+            parts.append(f"{len(note_ids)} 張便利貼")
+        extra = "與 " + "、".join(parts) if parts else ""
         self.undoable.emit(f"已刪除群組「{name}」{extra}")
 
     # ---------------------------------------------------------------- 自動整理
@@ -2999,7 +3006,8 @@ class Board(BoardFeatures, QWidget):
         if self.selection:
             self.delete_notes(sorted(self.selection))
         elif self.selected_group in self.groups:
-            self.remove_group(self.groups[self.selected_group])
+            # 刪除群組時裡面的便利貼與子群組一起刪除（可復原；只拿掉群組框用右鍵「移除群組」）
+            self.remove_group(self.groups[self.selected_group], with_notes=True)
 
     def _remove_note_widgets(self, ids: list[int]) -> None:
         if self._drag and self._drag["widget"].note.id in ids:

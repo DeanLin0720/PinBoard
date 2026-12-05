@@ -666,6 +666,8 @@ class Storage:
         try:
             self.conn.commit()
             self.conn.backup(out)
+            # 備份檔不用 WAL：之後開啟它（列出、還原、複製到 OneDrive）不會留下 -shm／-wal
+            out.execute("PRAGMA journal_mode=DELETE")
         finally:
             out.close()
         for r in self.conn.execute("SELECT DISTINCT image_path FROM notes WHERE image_path IS NOT NULL"):
@@ -733,16 +735,34 @@ class Storage:
         self.conn.executescript(SCHEMA)
         self._migrate()
         self.conn.commit()
+        # 圖片從這份備份旁邊的 images\ 補回（本機 backups\ 或 OneDrive 備份資料夾）
+        from .cloud_backup import load_manifest
+        manifest = load_manifest(path.parent)
+        changed = False
         for n in names:
             if self.is_external_image(n):
+                # 只記路徑的原檔不見了：改用 OneDrive 備份裡的副本（複製進 images\）
+                entry = manifest.get(n)
+                copy = path.parent / "external" / entry.get("file", "") if entry else None
+                if not Path(n).is_file() and copy is not None and copy.is_file():
+                    try:
+                        new_name = self.import_image_file(copy)
+                    except OSError:
+                        continue
+                    self.conn.execute("UPDATE notes SET image_path = ? WHERE image_path = ?", (new_name, n))
+                    changed = True
                 continue
             dst = self.images_dir / n
-            bak = self.backups_dir / "images" / n
+            bak = path.parent / "images" / n
+            if not dst.exists() and not bak.is_file():
+                bak = self.backups_dir / "images" / n
             if not dst.exists() and bak.is_file():
                 try:
                     shutil.copy2(bak, dst)
                 except OSError:
                     pass
+        if changed:
+            self.conn.commit()
         ids = [b.id for b in self.all_boards()]
         if not ids:
             self.conn.execute("INSERT INTO boards (id, name, sort, created_at) VALUES (1, '佈告欄', 0, ?)",

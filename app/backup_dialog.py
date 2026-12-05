@@ -3,11 +3,13 @@ from __future__ import annotations
 
 import sqlite3
 from datetime import datetime
+from pathlib import Path
 
 from PySide6.QtCore import Qt, QUrl
 from PySide6.QtGui import QDesktopServices
-from PySide6.QtWidgets import (QAbstractItemView, QApplication, QDialog, QHBoxLayout, QLabel, QListWidget,
-                               QListWidgetItem, QMessageBox, QPlainTextEdit, QPushButton, QVBoxLayout)
+from PySide6.QtWidgets import (QAbstractItemView, QApplication, QCheckBox, QDialog, QFileDialog, QFrame,
+                               QHBoxLayout, QLabel, QListWidget, QListWidgetItem, QMessageBox, QPlainTextEdit,
+                               QPushButton, QVBoxLayout)
 
 from . import icons, theme
 
@@ -48,11 +50,13 @@ class BackupDialog(QDialog):
         title = QLabel("備份")
         title.setObjectName("dialogTitle")
         root.addWidget(title)
-        hint = QLabel(f"每天第一次開啟程式時自動備份到程式旁的 backups 資料夾，保留最新 {board.backup_keep()} 份。"
+        hint = QLabel(f"每天第一次開啟程式時自動備份到程式旁的 backups 資料夾（開啟 OneDrive 時也複製一份過去），"
+                      f"各保留最新 {board.backup_keep()} 份。"
                       "還原前會先把目前的資料另存一份。")
         hint.setObjectName("dialogHint")
         hint.setWordWrap(True)
         root.addWidget(hint)
+        root.addWidget(self._build_cloud_box())
         self.list = QListWidget()
         self.list.setObjectName("trashList")
         self.list.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
@@ -80,6 +84,113 @@ class BackupDialog(QDialog):
         row.addWidget(close)
         root.addLayout(row)
         self._reload()
+        board.cloud_backup_state.connect(self._update_cloud)
+        self._update_cloud()
+
+    # ---------------------------------------------------------------- OneDrive
+    def _build_cloud_box(self) -> QFrame:
+        box = QFrame()
+        box.setObjectName("cloudBox")
+        lay = QVBoxLayout(box)
+        lay.setContentsMargins(12, 10, 12, 10)
+        lay.setSpacing(6)
+        self.cloud_check = QCheckBox("同時備份到 OneDrive")
+        self.cloud_check.setToolTip("每次備份後把資料庫與圖片複製到電腦上的 OneDrive 資料夾，由 OneDrive 自動上傳")
+        self.cloud_check.setChecked(self.board.cloud_backup_enabled())
+        self.cloud_check.toggled.connect(self._toggle_cloud)
+        lay.addWidget(self.cloud_check)
+        self.cloud_path = QLabel()
+        self.cloud_path.setObjectName("dialogHint")
+        self.cloud_path.setWordWrap(True)
+        self.cloud_path.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        lay.addWidget(self.cloud_path)
+        self.cloud_status = QLabel()
+        self.cloud_status.setObjectName("dialogHint")
+        self.cloud_status.setWordWrap(True)
+        lay.addWidget(self.cloud_status)
+        row = QHBoxLayout()
+        row.setSpacing(6)
+        change = QPushButton("變更資料夾…")
+        change.clicked.connect(self._choose_cloud_dir)
+        self.cloud_open_btn = QPushButton("開啟")
+        self.cloud_open_btn.clicked.connect(self._open_cloud_dir)
+        self.cloud_restore_btn = QPushButton("從 OneDrive 還原…")
+        self.cloud_restore_btn.clicked.connect(self._restore_from_cloud)
+        for b in (change, self.cloud_open_btn, self.cloud_restore_btn):
+            b.setObjectName("chipButton")
+            row.addWidget(b)
+        row.addStretch(1)
+        lay.addLayout(row)
+        return box
+
+    def _update_cloud(self) -> None:
+        from . import cloud_backup
+        st = self.storage
+        dest = cloud_backup.target_dir(st)
+        on = self.board.cloud_backup_enabled()
+        if dest is None:
+            self.cloud_path.setText("找不到這台電腦的 OneDrive 資料夾：請安裝並登入 OneDrive，或按「變更資料夾…」自己選擇")
+        else:
+            self.cloud_path.setText(f"位置：{dest}")
+        self.cloud_open_btn.setEnabled(dest is not None and dest.is_dir())
+        root = cloud_backup.browse_root(st)
+        self.cloud_restore_btn.setEnabled(root is not None and root.is_dir())
+        if self.board.cloud_backup_busy():
+            status = "正在複製到 OneDrive…"
+        elif not on:
+            status = "未開啟：只備份在這台電腦的 backups 資料夾"
+        elif st.get_setting("last_cloud_error"):
+            status = f"上次失敗：{st.get_setting('last_cloud_error')}"
+        elif (last := st.get_setting("last_cloud_backup")):
+            try:
+                status = f"上次備份到 OneDrive：{datetime.fromisoformat(last):%Y/%m/%d %H:%M}"
+            except ValueError:
+                status = "已開啟"
+        else:
+            status = "已開啟，還沒有備份到 OneDrive"
+        self.cloud_status.setText(status)
+
+    def _toggle_cloud(self, on: bool) -> None:
+        from . import cloud_backup
+        if on and cloud_backup.target_dir(self.storage) is None and not self._choose_cloud_dir(start=False):
+            self.cloud_check.blockSignals(True)
+            self.cloud_check.setChecked(False)
+            self.cloud_check.blockSignals(False)
+            return
+        self.storage.set_setting("cloud_backup", on)
+        if on:
+            self.board.start_cloud_backup(quiet=False)     # 開啟時馬上備份一次
+        self._update_cloud()
+
+    def _choose_cloud_dir(self, start: bool = True) -> bool:
+        from . import cloud_backup
+        cur = cloud_backup.target_dir(self.storage) or cloud_backup.detect_onedrive()
+        d = QFileDialog.getExistingDirectory(self, "選擇 OneDrive 備份資料夾", str(cur) if cur else "")
+        if not d:
+            return False
+        default = cloud_backup.default_dir()
+        same = default is not None and Path(d).resolve() == default.resolve()
+        self.storage.set_setting("cloud_backup_dir", None if same else d)
+        self.storage.set_setting("last_cloud_backup", None)
+        self.storage.set_setting("last_cloud_error", None)
+        if start and self.board.cloud_backup_enabled():
+            self.board.start_cloud_backup(quiet=False)
+        self._update_cloud()
+        return True
+
+    def _open_cloud_dir(self) -> None:
+        from . import cloud_backup
+        d = cloud_backup.target_dir(self.storage)
+        if d is not None and d.is_dir():
+            QDesktopServices.openUrl(QUrl.fromLocalFile(str(d)))
+
+    def _restore_from_cloud(self) -> None:
+        from . import cloud_backup
+        root = cloud_backup.browse_root(self.storage)
+        path, _ = QFileDialog.getOpenFileName(self, "選擇要還原的 OneDrive 備份", str(root) if root else "",
+                                              "PinBoard 備份 (pinboard-*.db);;所有檔案 (*)")
+        if path:
+            self._confirm_restore(path, _backup_label(Path(path)).splitlines()[0] + "（OneDrive）")
 
     def _reload(self) -> None:
         self.list.clear()
@@ -111,9 +222,11 @@ class BackupDialog(QDialog):
         items = self.list.selectedItems()
         if not items:
             return
-        path = items[0].data(Qt.ItemDataRole.UserRole)
+        self._confirm_restore(items[0].data(Qt.ItemDataRole.UserRole), items[0].text().splitlines()[0])
+
+    def _confirm_restore(self, path, label: str) -> None:
         box = QMessageBox(QMessageBox.Icon.Warning, "還原備份",
-                          f"用這份備份取代目前所有佈告欄的資料？\n\n{items[0].text().splitlines()[0]}\n\n"
+                          f"用這份備份取代目前所有佈告欄的資料？\n\n{label}\n\n"
                           "目前的資料會先另存一份，之後還可以再還原回來。",
                           QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel, self)
         box.button(QMessageBox.StandardButton.Yes).setText("還原")
