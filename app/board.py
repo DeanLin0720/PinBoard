@@ -286,7 +286,7 @@ class Board(BoardFeatures, QWidget):
         else:
             p.fillRect(r, QColor(theme.BOARD_BG))
         spacing = DOT_SPACING * self.zoom
-        if spacing < 4:
+        if spacing < 4 or cork:     # 軟木塞上不畫格點（紋理裡本來就看不出來，少疊一層比較快）
             return
         # 點陣畫成一格小圖重複鋪滿（比逐點畫反鋸齒圓點快很多，拖曳時每格都要重畫）
         n = max(4, round(spacing * dpr))            # 一格的裝置像素（取整數，避免鋪排時累積誤差）

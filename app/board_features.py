@@ -926,8 +926,9 @@ class LinkLayer(QWidget):
                 continue
             col = QColor(col)
             col.setAlpha(255 if hot else 225)
-            self._arrow(p, [QPointF(q.x() * z, q.y() * z) for q in pts], col,
-                        z * (1.35 if hot else 1.0), self._halo(), self.RADIUS * z)
+            draw = self._yarn if theme.STYLE == "cork" else self._arrow
+            draw(p, [QPointF(q.x() * z, q.y() * z) for q in pts], col,
+                 z * (1.35 if hot else 1.0), self._halo(), self.RADIUS * z)
             if lid == self._hover and lid in self._raw:
                 self._paint_handles(p, pts, col, z)
         self._rects = rects
@@ -990,6 +991,52 @@ class LinkLayer(QWidget):
         p.drawPolygon(tri)
         if halo is not None:
             p.drawEllipse(start, dot, dot)        # 起點小圓點：看得出是從哪張連出去
+
+    @classmethod
+    def _yarn(cls, p: QPainter, pts: list[QPointF], col: QColor, z: float,
+              halo: QColor | None = None, radius: float = 0.0) -> None:
+        """實體佈告欄：兩端用圖釘固定的毛線，落在佈告欄上有影子，線上有扭轉的紋路；終點留小箭頭標方向。"""
+        a, b = pts[-2], pts[-1]
+        length = math.hypot(b.x() - a.x(), b.y() - a.y())
+        if length < 2:
+            return
+        ux, uy = (b.x() - a.x()) / length, (b.y() - a.y()) / length
+        head = min(10 * z, length * (0.8 if len(pts) > 2 else 0.45))
+        tip = QPointF(b.x() - ux * 7 * z, b.y() - uy * 7 * z)     # 箭頭停在圖釘前
+        base = QPointF(tip.x() - ux * head, tip.y() - uy * head)
+        nx, ny = -uy, ux
+        w = head * 0.5
+        tri = QPolygonF([tip, QPointF(base.x() + nx * w, base.y() + ny * w),
+                         QPointF(base.x() - nx * w, base.y() - ny * w)])
+        line = cls._polyline(pts, radius)
+        width = 2.6 * z
+        sh = QPointF(1.2 * z, 2.0 * z)
+        shadow = QColor(30, 15, 0, 70)
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.setPen(QPen(shadow, width + 0.6 * z, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap,
+                      Qt.PenJoinStyle.RoundJoin))
+        p.drawPath(line.translated(sh))
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(shadow)
+        p.drawPolygon(tri.translated(sh))
+        yarn = QColor(col)
+        yarn.setAlpha(255)
+        p.setPen(QPen(yarn.darker(115), width, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap,
+                      Qt.PenJoinStyle.RoundJoin))
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.drawPath(line)
+        # 毛線的光澤：偏上的一條細亮線（實線；虛線每次重畫都要切整條路徑，拖曳時會變慢）
+        shine = QColor(yarn.lighter(150))
+        shine.setAlpha(150)
+        p.setPen(QPen(shine, max(0.7, width * 0.32), Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap,
+                      Qt.PenJoinStyle.RoundJoin))
+        p.drawPath(line.translated(-0.45 * z, -0.45 * z))
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(yarn.darker(115))
+        p.drawPolygon(tri)
+        r = 4.6 * z
+        theme.paint_pin(p, pts[0], yarn.name(), r)
+        theme.paint_pin(p, pts[-1], yarn.name(), r)
 
 
 class SelectBand(QWidget):

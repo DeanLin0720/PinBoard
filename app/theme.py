@@ -4,7 +4,7 @@ from __future__ import annotations
 import sys
 
 from PySide6.QtCore import QEvent, QObject, QPointF, Qt
-from PySide6.QtGui import QColor, QFont, QPainter, QPalette, QPixmap, QRadialGradient
+from PySide6.QtGui import QColor, QFont, QPainter, QPainterPath, QPalette, QPixmap, QRadialGradient
 from PySide6.QtWidgets import QApplication, QMenu, QWidget
 
 # ---------------------------------------------------------------- 基本色
@@ -222,6 +222,29 @@ def paint_pin(p: QPainter, center: QPointF, color: str, r: float = 6.0) -> None:
     p.setBrush(QColor(255, 255, 255, 170))
     p.drawEllipse(center - QPointF(r * 0.35, r * 0.38), r * 0.28, r * 0.22)
     p.restore()
+
+
+def paper_color(accent: QColor, t: float) -> QColor:
+    """實體佈告欄的紙板色：米色紙帶一點群組顏色。"""
+    return _mix(QColor("#F3EAD7"), QColor(accent), t)
+
+
+def tape_path(r) -> QPainterPath:
+    """紙膠帶：左右兩端撕開的鋸齒邊。"""
+    path = QPainterPath()
+    teeth = max(3, round(r.height() / 4))
+    step = r.height() / teeth
+    path.moveTo(r.left(), r.top())
+    path.lineTo(r.right(), r.top())
+    for i in range(teeth):
+        path.lineTo(r.right() - (2.5 if i % 2 == 0 else 0), r.top() + (i + 0.5) * step)
+        path.lineTo(r.right(), r.top() + (i + 1) * step)
+    path.lineTo(r.left(), r.bottom())
+    for i in range(teeth):
+        path.lineTo(r.left() + (2.5 if i % 2 == 0 else 0), r.bottom() - (i + 0.5) * step)
+        path.lineTo(r.left(), r.bottom() - (i + 1) * step)
+    path.closeSubpath()
+    return path
 
 
 def pin_color(key: int) -> str:

@@ -14,7 +14,7 @@ from typing import TYPE_CHECKING
 from PySide6.QtCore import (QEasingCurve, QEvent, QMimeData, QPointF, QRectF, QSize, Qt, QUrl,
                             QVariantAnimation)
 from PySide6.QtGui import (QColor, QDesktopServices, QDrag, QFont, QFontMetricsF, QImageReader,
-                           QPainter, QPainterPath, QPen, QPixmap, QTextCharFormat, QTextLayout,
+                           QLinearGradient, QPainter, QPainterPath, QPen, QPixmap, QTextCharFormat, QTextLayout,
                            QTextOption)
 from PySide6.QtWidgets import QApplication, QGraphicsEffect, QWidget
 
@@ -31,6 +31,11 @@ GAP = 10.0
 HEADER_H = 24.0
 FOOTER_H = 16.0
 RADIUS = 12.0
+CORK_RADIUS = 2.0       # 實體佈告欄：便利貼紙幾乎是直角
+
+
+def radius() -> float:
+    return CORK_RADIUS if theme.STYLE == "cork" else RADIUS
 THUMB_H = 120.0
 LINK_BOX = 36.0
 CLOSE_SIZE = 24.0
@@ -216,7 +221,7 @@ class CardShadow(QGraphicsEffect):
             card = QRectF(m, m, c.note.width * z, c.logical_h * z)
             dev = painter.device()
             dpr = dev.devicePixelRatioF() if dev is not None else 1.0
-            pm, corner = _shadow_tile(self.blur, RADIUS * z, self.color, dpr)
+            pm, corner = _shadow_tile(self.blur, radius() * z, self.color, dpr)
             pad = self.blur + 2
             outer = card.adjusted(-pad, -pad, pad, pad).translated(0, self.offset)
             painter.save()
@@ -1001,6 +1006,8 @@ class NoteWidget(QWidget):
         z = self.zoom
         if self.dragging or self._lifted:
             blur, off, alpha = 40, 18, 0.55
+        elif theme.STYLE == "cork":         # 釘在軟木塞上：影子貼近、比較實
+            blur, off, alpha = 7, 3, 0.45
         else:
             blur, off, alpha = 14, 4, 0.35
         if self.dimmed:
@@ -1083,6 +1090,47 @@ class NoteWidget(QWidget):
             p.drawPixmap(r, pm, QRectF(src.x() * dpr, src.y() * dpr, src.width() * dpr, src.height() * dpr))
         p.end()
 
+    @staticmethod
+    def _paint_paper(p: QPainter, c: dict, w: float, h: float) -> None:
+        """實體佈告欄：一張便利貼紙。上方黏膠處稍暗，越往下越翹起（淡淡的陰影），右下角折起一角。"""
+        k = max(6.0, min(16.0, w * 0.07, h * 0.12))      # 折角大小
+        r = CORK_RADIUS
+        paper = QPainterPath()
+        paper.moveTo(r, 0)
+        paper.lineTo(w - r, 0)
+        paper.quadTo(w, 0, w, r)
+        paper.lineTo(w, h - k)
+        paper.lineTo(w - k, h)
+        paper.lineTo(r, h)
+        paper.quadTo(0, h, 0, h - r)
+        paper.lineTo(0, r)
+        paper.quadTo(0, 0, r, 0)
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(c["bg"])
+        p.drawPath(paper)
+        shade = QLinearGradient(0, 0, 0, h)
+        shade.setColorAt(0.0, QColor(0, 0, 0, 14))
+        shade.setColorAt(min(0.45, 28 / max(h, 1)), QColor(0, 0, 0, 0))
+        shade.setColorAt(0.6, QColor(0, 0, 0, 0))
+        shade.setColorAt(1.0, QColor(60, 40, 0, 24))
+        p.setBrush(shade)
+        p.drawPath(paper)
+        # 折起來的一角：背面顏色稍淺，摺線一條淡淡的暗線
+        flap = QPainterPath()
+        flap.moveTo(w, h - k)
+        flap.lineTo(w - k, h)
+        flap.lineTo(w - k, h - k)
+        flap.closeSubpath()
+        p.setBrush(QColor(0, 0, 0, 34))
+        p.drawPath(flap.translated(-1.2, -1.2))
+        grad = QLinearGradient(w - k, h - k, w - k / 2, h - k / 2)
+        grad.setColorAt(0.0, QColor(c["bg"]).lighter(104))
+        grad.setColorAt(1.0, QColor(c["bg"]).darker(112))
+        p.setBrush(grad)
+        p.drawPath(flap)
+        p.setPen(QPen(QColor(0, 0, 0, 45), 0.8))
+        p.drawLine(QPointF(w, h - k), QPointF(w - k, h))
+
     def _render(self, p: QPainter) -> None:
         f = _Fonts.get()
         c = theme.note_colors(self.note.color)
@@ -1102,31 +1150,37 @@ class NoteWidget(QWidget):
 
 
         # 卡片底與邊框
+        cork = theme.STYLE == "cork"
+        rad = radius()
         bw = theme.BORDER_W
-        p.setPen(QPen(c["bd"], bw))
-        p.setBrush(c["bg"])
-        p.drawRoundedRect(QRectF(bw / 2, bw / 2, w - bw, h - bw), RADIUS, RADIUS)
+        if cork:
+            self._paint_paper(p, c, w, h)
+        else:
+            p.setPen(QPen(c["bd"], bw))
+            p.setBrush(c["bg"])
+            p.drawRoundedRect(QRectF(bw / 2, bw / 2, w - bw, h - bw), rad, rad)
         if self.merge_target:
             glow = QColor(c["ac"])
             glow.setAlphaF(0.12)
             p.setBrush(glow)
             p.setPen(QPen(c["ac"], 2, Qt.PenStyle.DashLine))
-            p.drawRoundedRect(QRectF(1, 1, w - 2, h - 2), RADIUS - 0.5, RADIUS - 0.5)
+            p.drawRoundedRect(QRectF(1, 1, w - 2, h - 2), max(1.0, rad - 0.5), max(1.0, rad - 0.5))
         elif self.selected:
             p.setPen(QPen(c["ac"], 2))
             p.setBrush(Qt.BrushStyle.NoBrush)
-            p.drawRoundedRect(QRectF(1, 1, w - 2, h - 2), RADIUS - 0.5, RADIUS - 0.5)
+            p.drawRoundedRect(QRectF(1, 1, w - 2, h - 2), max(1.0, rad - 0.5), max(1.0, rad - 0.5))
 
-        # 頂部列：圓點 + 類型標籤 + ×
+        # 頂部列：圓點 + 類型標籤 + ×（實體佈告欄：圓點換成上方中間的圖釘）
         cy = PAD_Y + HEADER_H / 2
-        if theme.STYLE == "cork":           # 實體佈告欄：上方中間釘一顆圖釘
+        if cork:
             theme.paint_pin(p, QPointF(w / 2, cy), theme.pin_color(n.id))
-        p.setPen(Qt.PenStyle.NoPen)
-        p.setBrush(c["ac"])
-        p.drawEllipse(QPointF(PAD_X + 4, cy), 4, 4)
+        else:
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(c["ac"])
+            p.drawEllipse(QPointF(PAD_X + 4, cy), 4, 4)
         p.setFont(f.label)
         p.setPen(c["ac"])
-        p.drawText(QRectF(PAD_X + 16, PAD_Y, 120, HEADER_H),
+        p.drawText(QRectF(PAD_X + (2 if cork else 16), PAD_Y, 120, HEADER_H),
                    Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
                    theme.TYPE_LABELS.get(n.type, ""))
         if self._hover == "close":

@@ -28,6 +28,12 @@ COLLAPSED_MIN_W = 150.0     # 收合後最窄的寬度
 MIN_W = 220.0
 MIN_H = 140.0
 RADIUS = 14.0
+CORK_RADIUS = 3.0           # 實體佈告欄：紙板的小圓角
+CORK_SHADOW = 3.0           # 實體佈告欄：紙板右下留給陰影的寬度（畫在框內，平常不多加陰影效果）
+
+
+def radius() -> float:
+    return CORK_RADIUS if theme.STYLE == "cork" else RADIUS
 DRAG_LIFT = 0.03   # 拖曳時拿起來放大的比例（和便利貼一樣）
 
 
@@ -67,7 +73,7 @@ class GroupShadow(QGraphicsEffect):
             box = QRectF(m, m, g.visual_width() * z, g.visual_height() * z)
             dev = painter.device()
             dpr = dev.devicePixelRatioF() if dev is not None else 1.0
-            pm, corner = _shadow_tile(self.blur, RADIUS * z, self.color, dpr)
+            pm, corner = _shadow_tile(self.blur, radius() * z, self.color, dpr)
             pad = self.blur + 2
             outer = box.adjusted(-pad, -pad, pad, pad).translated(0, self.offset)
             painter.save()
@@ -80,7 +86,7 @@ class GroupShadow(QGraphicsEffect):
             clip = QPainterPath()
             clip.setFillRule(Qt.FillRule.OddEvenFill)
             clip.addRect(outer.adjusted(-4, -4, 4, 4))
-            clip.addRoundedRect(box.adjusted(z, z, -z, -z), RADIUS * z, RADIUS * z)
+            clip.addRoundedRect(box.adjusted(z, z, -z, -z), radius() * z, radius() * z)
             painter.setClipPath(clip)
             _nine_slice(painter, outer, pm, corner, dpr)
             painter.restore()
@@ -285,7 +291,8 @@ class GroupWidget(QWidget):
         cw, ch = self.visual_width() * z, self.visual_height() * z
         pad = self._PAD
         key = (round(cw * dpr), round(ch * dpr), dpr, z, theme.STYLE, g.color, g.name, self.collapsed,
-               self.selected, self.highlight, self._area, self._editor is None, getattr(self, "count", None))
+               self.selected, self.highlight, self._area, self._editor is None, getattr(self, "count", None),
+               g.parent_id)
         pm = getattr(self, "_cache", None)
         if pm is None or self._cache_key != key:
             pm = QPixmap(key[0] + 2 * pad, key[1] + 2 * pad)
@@ -319,14 +326,13 @@ class GroupWidget(QWidget):
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
         p.setRenderHint(QPainter.RenderHint.TextAntialiasing)
         p.scale(self.zoom, self.zoom)
+        if theme.STYLE == "cork":
+            self._render_cork(p, c, w, h)
+            return
 
         outer = QRectF(1, 1, w - 2, h - 2)
         fill = QColor(c["bg"])
-        if theme.STYLE == "cork":           # 軟木塞上半透明會混成土色：像一張紙
-            fill = QColor(theme.hx("#1D2026"))
-            fill.setAlphaF(0.72 if not self.highlight else 0.9)
-        else:
-            fill.setAlphaF(0.55 if not self.highlight else 0.8)
+        fill.setAlphaF(0.55 if not self.highlight else 0.8)
         active = self.selected or self.highlight
         p.setPen(QPen(c["ac"] if active else c["bd"], 2 if active else 1.5,
                       Qt.PenStyle.SolidLine if active else Qt.PenStyle.DashLine))
@@ -383,6 +389,71 @@ class GroupWidget(QWidget):
                       Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
         for d in (5.0, 10.0):
             p.drawLine(QPointF(w - 5, h - 5 - d), QPointF(w - 5 - d, h - 5))
+
+    def _render_cork(self, p: QPainter, c: dict, w: float, h: float) -> None:
+        """實體佈告欄：一張釘在軟木塞上的紙板，標題寫在紙膠帶上。"""
+        g = self.group
+        sh = CORK_SHADOW
+        paper = QRectF(0, 0, w - sh, h - sh)
+        # 落在軟木塞上的影子（往右下，幾層半透明疊出柔邊）
+        p.setPen(Qt.PenStyle.NoPen)
+        for i, a in enumerate((26, 22, 18)):
+            p.setBrush(QColor(40, 22, 8, a))
+            p.drawRoundedRect(paper.translated(1 + i * 0.8, 1.5 + i * 0.8), CORK_RADIUS + 1, CORK_RADIUS + 1)
+        sub = self.board.parent_of(self) is not None if hasattr(self.board, "parent_of") else False
+        fill = theme.paper_color(c["ac"], 0.15 if sub else 0.06)
+        if self.highlight:
+            fill = theme.paper_color(c["ac"], 0.26)
+        p.setBrush(fill)
+        active = self.selected or self.highlight
+        if active:
+            p.setPen(QPen(c["ac"], 2, Qt.PenStyle.SolidLine if self.selected else Qt.PenStyle.DashLine))
+        else:
+            p.setPen(QPen(QColor(90, 60, 30, 60), 1))
+        p.drawRoundedRect(paper.adjusted(0.5, 0.5, -0.5, -0.5), CORK_RADIUS, CORK_RADIUS)
+
+        # 紙膠帶標題
+        name = g.name or "未命名群組"
+        if self._editor is not None:
+            name = " " * 40
+        fm = QFontMetricsF(self._title_font)
+        count_txt = "已收合" if self.collapsed else ""
+        max_name = max(40.0, w - PAD * 2 - 16 - (60 if self.collapsed else 0) - 30)
+        name = fm.elidedText(name, Qt.TextElideMode.ElideRight, max_name)
+        name_rect = QRectF(PAD + 4, 0, fm.horizontalAdvance(name) + 2, HEADER_H)
+        tape_h = HEADER_H - 14
+        tape = QRectF(PAD - 10, (HEADER_H - tape_h) / 2, name_rect.right() + 14 - (PAD - 10), tape_h)
+        tape_col = QColor(c["bg"])
+        tape_col.setAlphaF(0.95 if self._area == "header" else 0.8)
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(tape_col)
+        p.drawPath(theme.tape_path(tape))
+        p.setFont(self._title_font)
+        p.setPen(c["fg"])
+        p.drawText(name_rect, Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, name)
+        p.setFont(self._count_font)
+        p.setPen(QColor(theme.TEXT_DIM))
+        p.drawText(QRectF(tape.right() + 8, 0, 120, HEADER_H),
+                   Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, count_txt)
+
+        tr = self.toggle_rect()
+        if self._area == "toggle":
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(theme.overlay(24))
+            p.drawRoundedRect(tr, 6, 6)
+        icons.paint(p, tr.adjusted(4, 4, -4, -4),
+                    "chevron-right" if self.collapsed else "chevron-down",
+                    c["fg"] if self._area == "toggle" else theme.TEXT_DIM)
+        if self.collapsed:
+            return
+        # 上方中間一顆圖釘（避開左邊的膠帶與右邊的箭頭）
+        px = (tape.right() + tr.left()) / 2
+        if tr.left() - tape.right() > 40:
+            theme.paint_pin(p, QPointF(px, HEADER_H / 2), theme.pin_color(g.id + 3), 7.0)
+        p.setPen(QPen(c["ac"] if self._area == "grip" else QColor(90, 60, 30, 110), 1.6,
+                      Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+        for d in (5.0, 10.0):
+            p.drawLine(QPointF(w - sh - 5, h - sh - 5 - d), QPointF(w - sh - 5 - d, h - sh - 5))
 
     # ---------------------------------------------------------------- 滑鼠
     def area_at(self, pos: QPointF) -> str | None:
