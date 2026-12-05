@@ -270,19 +270,32 @@ class Board(BoardFeatures, QWidget):
     def paintEvent(self, event):  # noqa: N802
         p = QPainter(self)
         r = event.rect()
-        p.fillRect(r, QColor(theme.BOARD_BG))
+        dpr = self.devicePixelRatioF()
+        cork = theme.STYLE == "cork"
+        if cork:
+            # 實體佈告欄：軟木塞紋理依目前縮放先縮好一格（每格重畫時直接鋪，不必每次縮放貼圖）
+            ckey = (dpr, self.zoom)
+            if getattr(self, "_cork_key", None) != ckey:
+                n = max(16, round(theme.CORK_TILE * self.zoom * dpr))
+                self._cork_pm = theme.cork_tile(dpr).scaled(
+                    n, n, Qt.AspectRatioMode.IgnoreAspectRatio, Qt.TransformationMode.SmoothTransformation)
+                self._cork_pm.setDevicePixelRatio(dpr)
+                self._cork_key = ckey
+            p.setBrushOrigin(0, 0)
+            p.fillRect(r, QBrush(self._cork_pm))
+        else:
+            p.fillRect(r, QColor(theme.BOARD_BG))
         spacing = DOT_SPACING * self.zoom
         if spacing < 4:
             return
         # 點陣畫成一格小圖重複鋪滿（比逐點畫反鋸齒圓點快很多，拖曳時每格都要重畫）
-        dpr = self.devicePixelRatioF()
         n = max(4, round(spacing * dpr))            # 一格的裝置像素（取整數，避免鋪排時累積誤差）
-        key = (n, dpr, theme.BOARD_DOT, self.zoom)
+        key = (n, dpr, theme.BOARD_DOT, self.zoom, cork)
         tile = getattr(self, "_dot_tile", None)
         if tile is None or self._dot_key != key:
             tile = QPixmap(n, n)
             tile.setDevicePixelRatio(dpr)
-            tile.fill(QColor(theme.BOARD_BG))
+            tile.fill(Qt.GlobalColor.transparent if cork else QColor(theme.BOARD_BG))
             tp = QPainter(tile)
             tp.setRenderHint(QPainter.RenderHint.Antialiasing)   # 圓點：比 1px 方點清楚又不搶眼
             size = max(1.5, 1.6 * self.zoom)

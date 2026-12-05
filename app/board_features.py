@@ -29,8 +29,8 @@ SORT_OPTIONS = [
     ("due", "依提醒時間"),
     ("type", "依類型"),
 ]
-THEME_OPTIONS = [("dark", "深色"), ("charcoal", "暖炭"), ("midnight", "午夜藍"), ("contrast", "高對比"),
-                 ("light", "淺色"), ("system", "跟隨 Windows")]
+THEME_OPTIONS = [("dark", "深色"), ("midnight", "午夜藍"), ("contrast", "高對比"),
+                 ("light", "淺色"), ("cork", "實體佈告欄"), ("system", "跟隨 Windows")]
 
 
 ALIGN_OPTIONS = [

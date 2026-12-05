@@ -322,7 +322,11 @@ class GroupWidget(QWidget):
 
         outer = QRectF(1, 1, w - 2, h - 2)
         fill = QColor(c["bg"])
-        fill.setAlphaF(0.55 if not self.highlight else 0.8)
+        if theme.STYLE == "cork":           # 軟木塞上半透明會混成土色：像一張紙
+            fill = QColor(theme.hx("#1D2026"))
+            fill.setAlphaF(0.72 if not self.highlight else 0.9)
+        else:
+            fill.setAlphaF(0.55 if not self.highlight else 0.8)
         active = self.selected or self.highlight
         p.setPen(QPen(c["ac"] if active else c["bd"], 2 if active else 1.5,
                       Qt.PenStyle.SolidLine if active else Qt.PenStyle.DashLine))

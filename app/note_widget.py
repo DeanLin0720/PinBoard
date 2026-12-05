@@ -1119,6 +1119,8 @@ class NoteWidget(QWidget):
 
         # 頂部列：圓點 + 類型標籤 + ×
         cy = PAD_Y + HEADER_H / 2
+        if theme.STYLE == "cork":           # 實體佈告欄：上方中間釘一顆圖釘
+            theme.paint_pin(p, QPointF(w / 2, cy), theme.pin_color(n.id))
         p.setPen(Qt.PenStyle.NoPen)
         p.setBrush(c["ac"])
         p.drawEllipse(QPointF(PAD_X + 4, cy), 4, 4)

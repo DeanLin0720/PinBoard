@@ -3,8 +3,8 @@ from __future__ import annotations
 
 import sys
 
-from PySide6.QtCore import QEvent, QObject, Qt
-from PySide6.QtGui import QColor, QFont, QPalette
+from PySide6.QtCore import QEvent, QObject, QPointF, Qt
+from PySide6.QtGui import QColor, QFont, QPainter, QPalette, QPixmap, QRadialGradient
 from PySide6.QtWidgets import QApplication, QMenu, QWidget
 
 # ---------------------------------------------------------------- 基本色
@@ -19,10 +19,10 @@ BOARD_DOT = "#3A3F49"
 LINK_COLOR = "#8AB8F5"
 TEXT_SOFT = "#C3C7CF"
 CODE_FG = "#F0C674"
-MODE = "dark"            # 目前主題的明暗：dark / light（暖炭、午夜藍、高對比都屬於 dark）
-STYLE = "dark"           # 目前的顏色風格：dark / charcoal / midnight / contrast / light
+MODE = "dark"            # 目前主題的明暗：dark / light（午夜藍、高對比屬於 dark；實體佈告欄屬於 light）
+STYLE = "dark"           # 目前的顏色風格：dark / midnight / contrast / light / cork
 BORDER_W = 1.0           # 便利貼邊框粗細（高對比較粗）
-STYLES = [("dark", "深色"), ("charcoal", "暖炭"), ("midnight", "午夜藍"), ("contrast", "高對比"), ("light", "淺色")]
+STYLES = [("dark", "深色"), ("midnight", "午夜藍"), ("contrast", "高對比"), ("light", "淺色"), ("cork", "實體佈告欄")]
 STYLE_LABELS = dict(STYLES)
 
 FONT_FAMILIES = ["Inter", "Microsoft JhengHei UI", "Microsoft JhengHei", "Noto Sans TC", "sans-serif"]
@@ -55,6 +55,17 @@ _DARK_CONST = dict(BG_MAIN=BG_MAIN, TEXT_MAIN=TEXT_MAIN, TEXT_DIM=TEXT_DIM, TEXT
 _LIGHT_CONST = dict(BG_MAIN="#EFECE6", TEXT_MAIN="#24211D", TEXT_DIM="#6E6960", TEXT_FAINT="#8E887E",
                     TOOLBAR_BG="#F8F6F2", TOOLBAR_BORDER="#DCD7CE", BOARD_BG="#E7E3DB",
                     BOARD_DOT="#C4BDB0", LINK_COLOR="#2F6FC9", TEXT_SOFT="#3F3A33", CODE_FG="#9A5B00")
+# 實體佈告欄：軟木塞底，介面沿用淺色主題；便利貼用像真的便利貼紙的飽和色
+_CORK_CONST = dict(_LIGHT_CONST, BOARD_BG="#B8875A", BOARD_DOT="#9C6E44")
+_CORK_NOTES = {
+    "yellow": {"bg": "#FFF18C", "bd": "#E2C94E", "ac": "#A07F00", "fg": "#3E3408"},
+    "blue":   {"bg": "#BFE0FF", "bd": "#86B8E6", "ac": "#1F64B4", "fg": "#14304D"},
+    "green":  {"bg": "#CDF0A8", "bd": "#98CC6E", "ac": "#2F7F1E", "fg": "#1E3810"},
+    "pink":   {"bg": "#FFC6DC", "bd": "#EE93B6", "ac": "#B83468", "fg": "#4A1229"},
+    "purple": {"bg": "#DCCDFF", "bd": "#AF98EE", "ac": "#6A45CC", "fg": "#2A1C52"},
+    "orange": {"bg": "#FFCF9E", "bd": "#EDA664", "ac": "#B65A0C", "fg": "#47260A"},
+}
+PIN_COLORS = ["#D93A35", "#2F6FD6", "#2E9E4F", "#E5A812", "#8A4FD0", "#E8E4DA"]
 _DARK_NOTES = {k: dict(v) for k, v in NOTE_COLORS.items()}
 _LIGHT_NOTES = {
     "yellow": {"bg": "#FCF0BE", "bd": "#E3CC78", "ac": "#B8900A", "fg": "#4A3E12"},
@@ -107,15 +118,6 @@ def _hex(r: float, g: float, b: float) -> str:
     return "#{:02X}{:02X}{:02X}".format(*(max(0, min(255, round(v))) for v in (r, g, b)))
 
 
-def _tone_charcoal(v: float):
-    """暖炭：偏暖的炭灰（少一點藍光）。"""
-    if v < 100:
-        return v + 5, v + 1.5, v - 4
-    if v < 180:
-        return v + 5, v, v - 9
-    return v + 3, v - 1, v - 11
-
-
 def _tone_midnight(v: float):
     """午夜藍：藍灰底，稍微亮一點、對比柔和。"""
     if v < 100:
@@ -138,7 +140,7 @@ def _tone_contrast(v: float):
     return (v + (255 - v) * 0.8,) * 3
 
 
-_TONES = {"charcoal": _tone_charcoal, "midnight": _tone_midnight, "contrast": _tone_contrast}
+_TONES = {"midnight": _tone_midnight, "contrast": _tone_contrast}
 _tone_cache: dict[tuple[str, str], str] = {}
 
 
@@ -166,6 +168,64 @@ def hx(color: str) -> str:
     if MODE == "light":
         return _LIGHT_MAP_UP.get(color.upper(), color)
     return _toned(color, STYLE)
+
+
+# ---------------------------------------------------------------- 實體佈告欄
+CORK_TILE = 240                  # 軟木塞紋理一格的邏輯大小（無縫重複）
+_cork_tiles: dict[float, QPixmap] = {}
+
+
+def cork_tile(dpr: float) -> QPixmap:
+    """軟木塞紋理：固定亂數種子畫顆粒，左右上下接得起來。每種螢幕縮放只產生一次。"""
+    tile = _cork_tiles.get(dpr)
+    if tile is not None:
+        return tile
+    import random
+    rnd = random.Random(20261205)
+    n = CORK_TILE
+    tile = QPixmap(round(n * dpr), round(n * dpr))
+    tile.setDevicePixelRatio(dpr)
+    tile.fill(QColor(BOARD_BG))
+    p = QPainter(tile)
+    p.setRenderHint(QPainter.RenderHint.Antialiasing)
+    p.setPen(Qt.PenStyle.NoPen)
+    tones = [(92, 58, 28), (120, 80, 42), (150, 106, 64), (204, 160, 108), (222, 184, 132), (70, 44, 22)]
+    weights = [3, 4, 4, 4, 2, 1]
+    for _ in range(2600):
+        r, g, b = rnd.choices(tones, weights)[0]
+        p.setBrush(QColor(r, g, b, rnd.randint(40, 150)))
+        x, y = rnd.uniform(0, n), rnd.uniform(0, n)
+        rw, rh = rnd.uniform(0.6, 2.4), rnd.uniform(0.5, 1.8)
+        for ox in (-n, 0, n) if (x < 3 or x > n - 3) else (0,):
+            for oy in (-n, 0, n) if (y < 3 or y > n - 3) else (0,):
+                p.drawEllipse(QPointF(x + ox, y + oy), rw, rh)
+    p.end()
+    _cork_tiles[dpr] = tile
+    return tile
+
+
+def paint_pin(p: QPainter, center: QPointF, color: str, r: float = 6.0) -> None:
+    """圖釘：落在佈告欄上的影子＋有亮點的圓頭。"""
+    p.save()
+    p.setPen(Qt.PenStyle.NoPen)
+    p.setBrush(QColor(0, 0, 0, 70))
+    p.drawEllipse(center + QPointF(r * 0.45, r * 0.55), r * 1.02, r * 1.02)
+    base = QColor(color)
+    grad = QRadialGradient(center - QPointF(r * 0.35, r * 0.4), r * 1.35)
+    grad.setColorAt(0.0, base.lighter(165))
+    grad.setColorAt(0.45, base)
+    grad.setColorAt(1.0, base.darker(150))
+    p.setBrush(grad)
+    p.setPen(QColor(0, 0, 0, 60))
+    p.drawEllipse(center, r, r)
+    p.setPen(Qt.PenStyle.NoPen)
+    p.setBrush(QColor(255, 255, 255, 170))
+    p.drawEllipse(center - QPointF(r * 0.35, r * 0.38), r * 0.28, r * 0.22)
+    p.restore()
+
+
+def pin_color(key: int) -> str:
+    return PIN_COLORS[key % len(PIN_COLORS)]
 
 
 def overlay(alpha: int) -> QColor:
@@ -210,6 +270,8 @@ def _style_notes(style: str) -> dict[str, dict[str, str]]:
     """各風格的便利貼色票。"""
     if style == "light":
         return _LIGHT_NOTES
+    if style == "cork":
+        return _CORK_NOTES
     if style == "contrast":
         out = {}
         for k, v in _DARK_NOTES.items():
@@ -227,8 +289,10 @@ def set_mode(mode: str) -> None:
     """切換色票（模組層級的常數與 NOTE_COLORS 會就地更新）。"""
     global MODE, STYLE, BORDER_W
     STYLE = mode if mode in STYLE_LABELS else "dark"
-    MODE = "light" if STYLE == "light" else "dark"
-    if MODE == "light":
+    MODE = "light" if STYLE in ("light", "cork") else "dark"
+    if STYLE == "cork":
+        consts = _CORK_CONST
+    elif MODE == "light":
         consts = _LIGHT_CONST
     elif STYLE == "dark":
         consts = _DARK_CONST
