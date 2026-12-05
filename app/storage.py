@@ -356,7 +356,7 @@ class Storage:
 
     def add_note(self, type: str, title: str = "", body: str = "", color: str = "yellow",
                  image_path: str | None = None, x: float = 0.0, y: float = 0.0,
-                 width: float = 240.0, z: int | None = None) -> Note:
+                 width: float = 240.0, z: int | None = None, commit: bool = True) -> Note:
         if type not in NOTE_TYPES:
             raise ValueError(f"未知的便利貼類型：{type}")
         if z is None:
@@ -367,17 +367,19 @@ class Storage:
             " board_id) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
             (type, color, title, body, image_path, max(0.0, x), max(0.0, y), width, z, ts, ts, self.board_id),
         )
-        self.conn.commit()
+        if commit:
+            self.conn.commit()
         return self.get_note(cur.lastrowid)  # type: ignore[return-value]
 
-    def update_note(self, note_id: int, **fields: Any) -> None:
+    def update_note(self, note_id: int, commit: bool = True, **fields: Any) -> None:
         cols = [k for k in fields if k in _UPDATABLE]
         if not cols:
             return
         sets = ", ".join(f"{c} = ?" for c in cols) + ", updated_at = ?"
         values = [fields[c] for c in cols] + [now_iso(), note_id]
         self.conn.execute(f"UPDATE notes SET {sets} WHERE id = ?", values)
-        self.conn.commit()
+        if commit:
+            self.conn.commit()
 
     def update_positions(self, items: Iterable[tuple[int, float, float]]) -> None:
         ts = now_iso()

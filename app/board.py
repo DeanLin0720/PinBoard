@@ -2337,6 +2337,7 @@ class Board(BoardFeatures, QWidget):
         tpl_pos = self.to_logical(e.pos())
         tpl_acts = self._template_menu(nm, QPointF(max(0.0, tpl_pos.x() - 20), max(0.0, tpl_pos.y() - 20)))
         menu.addMenu(nm)
+        act_import = menu.addAction(icons.icon("import", dim), "匯入資料…")
         menu.addSeparator()
 
         # 佈告欄：切換、管理，以及整個佈告欄的動作
@@ -2416,6 +2417,9 @@ class Board(BoardFeatures, QWidget):
             return
         if chosen is act_guide:
             self.show_guide()
+            return
+        if chosen is act_import:
+            self.import_dialog(QPointF(max(0.0, pos.x() - 20), max(0.0, pos.y() - 20)))
             return
         if chosen in tpl_acts:
             kind, val = tpl_acts[chosen]
@@ -3157,6 +3161,8 @@ class Board(BoardFeatures, QWidget):
             self.message.emit("已復原：移除新增的群組")
         elif kind == "created":
             self._undo_created(entry)
+        elif kind == "imported":
+            self._undo_imported(entry)
         elif kind == "archive":
             self._undo_archive(entry)
         elif kind == "archive_group":
@@ -3251,6 +3257,8 @@ class Board(BoardFeatures, QWidget):
         cm.addSeparator()
         act_dup = cm.addAction(icons.icon("duplicate", dim), "建立副本\tCtrl+D")
         menu.addMenu(cm)
+        act_export = menu.addAction(icons.icon("export", dim),
+                                    f"匯出 {len(targets)} 張…\tCtrl+E" if multi else "匯出…\tCtrl+E")
         act_ocr = act_refetch = act_unpreview = act_open_image = act_open_file = act_reveal = None
         if not multi and w.note.type == "img":
             act_open_image = menu.addAction(icons.icon("external", dim), "開啟原圖")
@@ -3316,6 +3324,9 @@ class Board(BoardFeatures, QWidget):
             return
         if chosen is act_dup:
             self.duplicate_notes(targets)
+            return
+        if chosen is act_export:
+            self.export_notes(targets)
             return
         if chosen in align_acts:
             self.align_notes(targets, align_acts[chosen])
@@ -3439,6 +3450,7 @@ class Board(BoardFeatures, QWidget):
         menu.addMenu(lm)
         act_select = menu.addAction(icons.icon("group", dim), "選取群組內便利貼")
         act_gmd = menu.addAction(icons.icon("copy", dim), "複製成 Markdown")
+        act_gexport = menu.addAction(icons.icon("export", dim), "匯出群組…\tCtrl+E")
         menu.addSeparator()
         act_archive = menu.addAction(icons.icon("archive", dim), "封存群組與其中的便利貼")
         act_remove = menu.addAction(icons.icon("x", dim), "移除群組（保留便利貼）")
@@ -3466,6 +3478,8 @@ class Board(BoardFeatures, QWidget):
             self.sort_group(g, sort_acts[chosen])
         elif chosen is act_gmd:
             self.copy_group_markdown(g)
+        elif chosen is act_gexport:
+            self.export_group(g)
         elif chosen in link_acts:
             kind, lid = link_acts[chosen]
             if kind == "start":

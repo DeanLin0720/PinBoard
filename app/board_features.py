@@ -16,6 +16,8 @@ from PySide6.QtWidgets import QApplication, QWidget
 
 from . import icons, link_route, theme
 from .clipboard import NoteSpec
+from .group_widget import MIN_H as GROUP_MIN_H
+from .group_widget import MIN_W as GROUP_MIN_W
 
 REPEAT_LABELS = {"": "不重複", "daily": "每天", "weekdays": "平日（週一～週五）", "weekly": "每週", "monthly": "每月"}
 MIN_NOTE_W = 160.0
@@ -1239,6 +1241,252 @@ class BoardFeatures:
         if gs:
             self.relayout_groups(list(gs.values()))
         self.message.emit(f"已復原：移除複製的 {len(ids)} 張便利貼")
+
+    # ------------------------------------------------------------ 匯出／匯入（.pinboard 檔）
+    def _exchange_dir(self) -> str:
+        d = self.storage.get_setting("exchange_dir", "")
+        if d and Path(d).is_dir():
+            return d
+        docs = Path.home() / "Documents"
+        return str(docs if docs.is_dir() else Path.home())
+
+    @staticmethod
+    def _safe_filename(text: str, fallback: str) -> str:
+        text = (text or "").strip().split("\n")[0][:40]
+        text = "".join("_" if c in '<>:"/\\|?*' or ord(c) < 32 else c for c in text).strip(" .")
+        return text or fallback
+
+    def export_selected(self) -> None:
+        """有選取便利貼時匯出它們；否則匯出選取的群組。"""
+        ws = [self.notes[i] for i in sorted(self.selection) if i in self.notes]
+        if ws:
+            self.export_notes(ws)
+        elif self.selected_group in self.groups:
+            self.export_group(self.groups[self.selected_group])
+        else:
+            self.message.emit("先選取要匯出的便利貼或群組")
+
+    def export_notes(self, ws) -> None:
+        notes = [w.note for w in ws]
+        ids = {n.id for n in notes}
+        links = [(a, b) for a, b in self.links.values()
+                 if not isinstance(a, tuple) and not isinstance(b, tuple) and a in ids and b in ids]
+        first = min(notes, key=lambda n: (n.y, n.x))
+        name = self._safe_filename(first.title or first.body, "便利貼")
+        if len(notes) > 1:
+            name += f" 等 {len(notes)} 張"
+        self._export(notes, [], links, name)
+
+    def export_group(self, g) -> None:
+        import dataclasses
+        gs = [g] + self.children_of(g)
+        groups = []
+        for x in gs:
+            hidden = self._collapsed_hidden.get(x.group.id, set()) if x.collapsed else set()
+            groups.append(dataclasses.replace(x.group, hidden_ids=",".join(str(i) for i in sorted(hidden))))
+        notes = [w.note for w in self.all_members(g)]
+        nids = {n.id for n in notes}
+        gids = {x.group.id for x in gs}
+
+        def inside(key):
+            return key[1] in gids if isinstance(key, tuple) else key in nids
+
+        links = [(a, b) for a, b in self.links.values() if inside(a) and inside(b)]
+        self._export(notes, groups, links, self._safe_filename(g.group.name, "群組"))
+
+    def _export(self, notes, groups, links, name: str) -> None:
+        from PySide6.QtWidgets import QFileDialog
+        from . import exchange
+        start = str(Path(self._exchange_dir()) / (name + exchange.EXT))
+        path, _ = QFileDialog.getSaveFileName(self.window(), "匯出", start, exchange.FILTER)
+        if not path:
+            return
+        if not path.lower().endswith(exchange.EXT):
+            path += exchange.EXT
+        try:
+            n = exchange.write_package(path, self.storage, notes, groups, links)
+        except OSError as e:
+            self.message.emit(f"匯出失敗：{e}")
+            return
+        self.storage.set_setting("exchange_dir", str(Path(path).parent))
+        parts = [f"{n['notes']} 張便利貼"]
+        if n["groups"]:
+            parts.insert(0, f"{n['groups']} 個群組")
+        if n["links"]:
+            parts.append(f"{n['links']} 條連線")
+        self.message.emit(f"已匯出 {'、'.join(parts)} 到 {Path(path).name}")
+
+    def import_dialog(self, pos: QPointF | None = None) -> None:
+        from PySide6.QtWidgets import QFileDialog
+        from . import exchange
+        path, _ = QFileDialog.getOpenFileName(self.window(), "匯入", self._exchange_dir(),
+                                              exchange.FILTER + ";;所有檔案 (*)")
+        if path:
+            self.storage.set_setting("exchange_dir", str(Path(path).parent))
+            self.import_file(path, pos)
+
+    def import_file(self, path, pos: QPointF | None = None) -> bool:
+        """匯入 .pinboard 檔：左上角放在 pos（預設畫面中央），整批保持原本的相對位置；
+        和現有的東西重疊時整批移到最近的空位。可以 Ctrl+Z 復原。"""
+        from . import exchange
+        from .storage import NOTE_TYPES
+        try:
+            data, z = exchange.read_package(path)
+        except exchange.ImportError_ as e:
+            self.message.emit(f"無法匯入：{e}")
+            return False
+        self._finish_anim()
+
+        def num(v, default=0.0):
+            try:
+                return float(v)
+            except (TypeError, ValueError):
+                return default
+
+        with z:
+            src_notes = [d for d in data.get("notes", []) if isinstance(d, dict) and d.get("type") in NOTE_TYPES]
+            src_groups = [d for d in data.get("groups", []) if isinstance(d, dict)]
+            if not src_notes and not src_groups:
+                self.message.emit("匯入檔裡沒有便利貼")
+                return False
+            xs = [num(d.get("x")) for d in src_notes + src_groups]
+            ys = [num(d.get("y")) for d in src_notes + src_groups]
+            if pos is None:
+                c = self.view.visible_logical_center()
+                pos = QPointF(max(0.0, c.x() - 200), max(0.0, c.y() - 150))
+            dx, dy = pos.x() - min(xs), pos.y() - min(ys)
+
+            # 群組：上層群組先建立（子群組要知道上層的新 id）
+            gmap, new_groups = {}, []
+            by_id = {d.get("id"): d for d in src_groups}
+            order = sorted(src_groups, key=lambda d: (d.get("parent") in by_id, num(d.get("z"))))
+            for d in order:
+                parent = gmap.get(d.get("parent"))
+                grp = self.storage.add_group(
+                    name=str(d.get("name", "")), color=str(d.get("color", "yellow")),
+                    x=num(d.get("x")) + dx, y=num(d.get("y")) + dy,
+                    width=max(GROUP_MIN_W, num(d.get("width"), 520.0)),
+                    height=max(GROUP_MIN_H, num(d.get("height"), 360.0)), parent_id=parent)
+                gmap[d.get("id")] = grp.id
+                new_groups.append((grp, d))
+
+            # 便利貼：保持原本的上下層順序，放在現有便利貼上面
+            nmap, created = {}, []
+            top = max((w.note.z for w in self.notes.values()), default=0)
+            images: dict[str, str | None] = {}
+            for k, d in enumerate(sorted(src_notes, key=lambda d: num(d.get("z")))):
+                img = d.get("image") or ""
+                if img and img not in images:
+                    images[img] = exchange.extract_image(z, img, self.storage)
+                note = self.storage.add_note(
+                    type=d["type"], title=str(d.get("title", "")), body=str(d.get("body", "")),
+                    color=str(d.get("color", "yellow")), image_path=images.get(img) if img else None,
+                    x=num(d.get("x")) + dx, y=num(d.get("y")) + dy,
+                    width=num(d.get("width"), 240.0) or 240.0, z=top + 1 + k, commit=False)
+                extra = {"hide_preview": int(num(d.get("hide_preview"))), "tags": str(d.get("tags", "")),
+                         "pinned": int(num(d.get("pinned"))), "repeat": str(d.get("repeat", "")),
+                         "ocr_text": str(d.get("ocr_text", "")), "unfold": int(num(d.get("unfold")))}
+                if d.get("due_at"):
+                    extra["due_at"] = str(d["due_at"])
+                self.storage.update_note(note.id, commit=False, **extra)
+                for f, v in extra.items():
+                    setattr(note, f, v)
+                nmap[d.get("id")] = note.id
+                created.append(note)
+
+            def end(e):
+                if not (isinstance(e, list) and len(e) == 2):
+                    return None
+                if e[0] == "g":
+                    return ("g", gmap[e[1]]) if e[1] in gmap else None
+                return nmap.get(e[1])
+
+            self.storage.conn.commit()
+            n_links = 0
+            for pair in data.get("links", []):
+                if isinstance(pair, list) and len(pair) == 2:
+                    a, b = end(pair[0]), end(pair[1])
+                    if a is not None and b is not None and self.storage.add_link(a, b) is not None:
+                        n_links += 1
+
+        gws = [self._make_group(grp) for grp, _d in new_groups]
+        nws = [self._make_widget(note) for note in created]
+        self._restack()
+
+        # 整批和現有的東西重疊時，整批移到最近的空位
+        mine = set(gws) | set(nws)
+        rects = [w.logical_rect() for w in nws] + [g.full_rect() for g in gws]
+        box = rects[0]
+        for r in rects[1:]:
+            box = box.united(r)
+        placed = [g.logical_rect() for g in self.groups.values()
+                  if g not in mine and self.parent_of(g) is None and not g.isHidden()]
+        placed += [w.logical_rect() for w in self.notes.values() if w not in mine and not w.isHidden()]
+        inner = box.adjusted(1, 1, -1, -1)
+        if any(inner.intersects(p) for p in placed):
+            spot = self._free_spot(box, placed, self.snap_grid)
+            sx, sy = spot.x() - box.x(), spot.y() - box.y()
+            for g in gws:
+                g.group.x += sx
+                g.group.y += sy
+                g.apply_geometry()
+                self.storage.update_group(g.group.id, x=g.group.x, y=g.group.y)
+            for w in nws:
+                w.note.x += sx
+                w.note.y += sy
+                w.apply_geometry()
+            self.storage.update_positions([(w.note.id, w.note.x, w.note.y) for w in nws])
+            box.translate(sx, sy)
+
+        # 原本收合的群組：子群組先收合，上層群組再把子群組裡的一起藏起來
+        for g, d in sorted(zip(gws, (d for _g, d in new_groups)), key=lambda t: t[0].group.parent_id is None):
+            if not num(d.get("collapsed")):
+                continue
+            hidden = [nmap[i] for i in d.get("hidden", []) if i in nmap]
+            g.group.collapsed = 1
+            g.group.hidden_ids = ",".join(str(i) for i in sorted(hidden))
+            self.storage.update_group(g.group.id, collapsed=1, hidden_ids=g.group.hidden_ids)
+            self._hide_collapsed_members(g)
+            g.apply_geometry()
+            g.update()
+        self._sync_group_visibility()
+        self._lower_groups()
+        self._raise_pinned()
+        self.load_links()
+
+        self._undo.append({"kind": "imported", "notes": [n.id for n in created], "groups": [g.group.id for g in gws]})
+        self.set_selection({w.note.id for w in nws if not w.isHidden()})
+        self.select_group(gws[0].group.id if gws and not nws else None)
+        self._notes_changed()
+        z_ = self.zoom
+        self.view.ensureVisible(round(box.center().x() * z_), round(box.center().y() * z_),
+                                round(min(box.width() * z_, self.view.viewport().width()) / 2),
+                                round(min(box.height() * z_, self.view.viewport().height()) / 2))
+        parts = []
+        if gws:
+            parts.append(f"{len(gws)} 個群組")
+        parts.append(f"{len(created)} 張便利貼")
+        if n_links:
+            parts.append(f"{n_links} 條連線")
+        self.undoable.emit(f"已匯入 {'、'.join(parts)}")
+        return True
+
+    def _undo_imported(self, entry) -> None:
+        ids = [i for i in entry["notes"] if i in self.notes]
+        self._drop_groups(entry.get("groups", []))
+        for i in ids:
+            w = self.notes.pop(i)
+            w.hide()
+            w.deleteLater()
+        self.selection -= set(ids)
+        self.storage.soft_delete(ids)
+        self.storage.delete_forever(ids)
+        self.storage._clean_links()
+        self.storage.conn.commit()
+        self.load_links()
+        self.select_group(None)
+        self._notes_changed()
+        self.message.emit("已復原：移除匯入的內容")
 
     # ------------------------------------------------------------ 框選
     def band_press(self, e) -> None:

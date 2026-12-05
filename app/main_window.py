@@ -163,6 +163,7 @@ class MainWindow(QMainWindow):
         sc("Ctrl+N", lambda: self.board.new_text_note())
         sc("Ctrl+G", lambda: self.board.new_group())
         sc("Ctrl+D", self._guard(self.board.duplicate_selected))
+        sc("Ctrl+E", self._guard(self.board.export_selected))
         sc("Ctrl+Shift+V", self.board.open_clip_history)
         sc("Ctrl+Shift+C", self._guard(self._copy_markdown))
         sc(QKeySequence.StandardKey.Paste, self._guard(self.board.paste_from_clipboard))
