@@ -14,6 +14,7 @@ from PySide6.QtWidgets import (QAbstractButton, QButtonGroup, QCheckBox, QColorD
                                QDialog, QFileDialog, QHBoxLayout, QLabel, QLineEdit, QPlainTextEdit,
                                QPushButton, QVBoxLayout, QWidget)
 
+from .md_editor import MarkdownEdit
 from . import theme
 from .clipboard import IMAGE_FILTER, is_image_file, is_url
 
@@ -157,12 +158,12 @@ class NoteEditor(QDialog):
         self.title_edit = QLineEdit(note.title if note else "")
         root.addWidget(self.title_edit)
 
-        self.body_edit: QPlainTextEdit | None = None
+        self.body_edit: MarkdownEdit | None = None
         self.url_edit: QLineEdit | None = None
         if note_type == "text":
             root.addSpacing(4)
             root.addWidget(self._field_label("內文"))
-            self.body_edit = QPlainTextEdit(note.body if note else "")
+            self.body_edit = MarkdownEdit(note.body if note else "", note.color if note else "yellow")
             self.body_edit.setMinimumHeight(170)
             self.body_edit.setTabChangesFocus(True)
             self.body_edit.installEventFilter(self)
@@ -332,6 +333,8 @@ class NoteEditor(QDialog):
     def _update_accent(self) -> None:
         ac = theme.note_colors(self.selected_color())["ac"].name()
         self.accent_dot.setStyleSheet(f"background:{ac}; border-radius:5px;")
+        if self.body_edit is not None:
+            self.body_edit.set_note_color(self.selected_color())
 
     def _set_error(self, text: str) -> None:
         self.error_label.setText(text)
