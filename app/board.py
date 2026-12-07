@@ -3000,22 +3000,6 @@ class Board(BoardFeatures, QWidget):
         w.note.body = body
         self.storage.update_note(w.note.id, body=body)
         w.refresh()
-        from .note_widget import checklist_counts
-        done, total = checklist_counts(body)
-        if total and done == total and not w.note.hide_preview:
-            nid = w.note.id
-            QTimer.singleShot(700, lambda: self._auto_collapse(nid))
-
-    def _auto_collapse(self, nid: int) -> None:
-        """清單全部勾完：稍等一下讓人看到打勾，再自動收合。"""
-        from .note_widget import checklist_counts
-        w = self.notes.get(nid)
-        if w is None or w.note.hide_preview:
-            return
-        done, total = checklist_counts(w.note.body)
-        if total and done == total:
-            self.toggle_preview([w], hide=True)
-            self.message.emit("清單全部完成，已自動收合（點 👁 可展開）")
 
     def reorder_lines(self, w: NoteWidget, body: str, old_body: str) -> None:
         """勾選項目拖曳排序後存檔（可 Ctrl+Z 復原）。"""
