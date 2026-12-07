@@ -180,6 +180,9 @@ class MarkdownEdit(QTextEdit):
         self.highlighter = MarkdownHighlighter(self)
         self.setPlainText(text)
         self.cursorPositionChanged.connect(self._cursor_moved)
+        # 清空或打第一個字時整格重畫，提示文字才會完整出現或消失
+        self.textChanged.connect(
+            lambda: self.document().characterCount() <= 2 and self.viewport().update())
         self.set_note_color(color)
 
     # ---------------------------------------------------------------- 文字與行高
@@ -198,6 +201,26 @@ class MarkdownEdit(QTextEdit):
         bf.setLineHeight(self._line_h, QTextBlockFormat.LineHeightTypes.MinimumHeight.value)
         cur.mergeBlockFormat(bf)
         doc.setUndoRedoEnabled(undo)
+
+    def setPlaceholderText(self, text: str) -> None:  # noqa: N802
+        # Qt 只在第一行的高度內畫提示文字，多行時會被截掉，改成自己畫
+        self._placeholder = text
+        self.viewport().update()
+
+    def placeholderText(self) -> str:  # noqa: N802
+        return getattr(self, "_placeholder", "")
+
+    def _paint_placeholder(self, p: QPainter) -> None:
+        text = self.placeholderText()
+        if not text or not self.document().isEmpty():
+            return
+        cr = self.cursorRect()
+        r = QRectF(self.viewport().rect()).adjusted(cr.left(), cr.top(), -cr.left(), -cr.left())
+        col = QColor(self.colors["fg"])
+        col.setAlphaF(0.45)
+        p.setPen(col)
+        p.setFont(self.font())
+        p.drawText(r, int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop | Qt.TextFlag.TextWordWrap), text)
 
     def insertFromMimeData(self, source) -> None:  # noqa: N802
         if source.hasText():
@@ -262,6 +285,7 @@ class MarkdownEdit(QTextEdit):
         c = self.colors
         p = QPainter(self.viewport())
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        self._paint_placeholder(p)
         ac = QColor(c["ac"])
         active = self.highlighter.active
         for b, r in self._visible_blocks():
