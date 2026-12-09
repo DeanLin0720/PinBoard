@@ -22,7 +22,8 @@ CODE_FG = "#F0C674"
 MODE = "dark"            # 目前主題的明暗：dark / light（午夜藍、高對比屬於 dark；實體佈告欄屬於 light）
 STYLE = "dark"           # 目前的顏色風格：dark / midnight / contrast / light / cork
 BORDER_W = 1.0           # 便利貼邊框粗細（高對比較粗）
-STYLES = [("dark", "深色"), ("midnight", "午夜藍"), ("contrast", "高對比"), ("light", "淺色"), ("cork", "實體佈告欄")]
+STYLES = [("dark", "深色"), ("midnight", "午夜藍"), ("contrast", "高對比"), ("light", "淺色"), ("mist", "晨霧"),
+          ("cork", "實體佈告欄")]
 STYLE_LABELS = dict(STYLES)
 
 FONT_FAMILIES = ["Inter", "Microsoft JhengHei UI", "Microsoft JhengHei", "Noto Sans TC", "sans-serif"]
@@ -104,8 +105,36 @@ def _warm(c: str) -> str:
     return "#{:02X}{:02X}{:02X}".format(min(255, round(v + 3 * t)), round(v), max(0, round(v - 7 * t))) + alpha
 
 
+def _cool(c: str) -> str:
+    """晨霧：中性灰白往藍灰靠（純白改成帶一點藍的白），有顏色的不動。"""
+    body, alpha = c[:7], c[7:]
+    r, g, b = (int(body[i:i + 2], 16) for i in (1, 3, 5))
+    if max(r, g, b) - min(r, g, b) > 14:
+        return c
+    v = (r + g + b) / 3
+    if v >= 254:
+        return "#FAFBFD" + alpha
+    t = 1.0 if v >= 150 else 0.6               # 亮的灰（底色、邊框）藍一點，深的文字色只帶一點
+    return "#{:02X}{:02X}{:02X}".format(max(0, round(v - 6 * t)), round(v - 1 * t),
+                                        min(255, round(v + 6 * t))) + alpha
+
+
+_MIST_MAP_UP = {k.upper(): _cool(v) for k, v in _LIGHT_MAP.items()}
 _LIGHT_MAP = {k: _warm(v) for k, v in _LIGHT_MAP.items()}
 _LIGHT_MAP_UP = {k.upper(): v for k, v in _LIGHT_MAP.items()}
+
+# 晨霧：冷色調的淺色主題（藍灰底、帶藍的白色介面），便利貼用清爽的粉彩色
+_MIST_CONST = dict(BG_MAIN="#E8EDF3", TEXT_MAIN="#1C2330", TEXT_DIM="#5D6778", TEXT_FAINT="#8790A0",
+                   TOOLBAR_BG="#F6F8FB", TOOLBAR_BORDER="#D2D9E3", BOARD_BG="#DCE4EE",
+                   BOARD_DOT="#B3BFCF", LINK_COLOR="#2563C9", TEXT_SOFT="#343E4E", CODE_FG="#8A4B00")
+_MIST_NOTES = {
+    "yellow": {"bg": "#FFF7D1", "bd": "#ECD98C", "ac": "#A88300", "fg": "#40360E"},
+    "blue":   {"bg": "#E3EEFF", "bd": "#B2CBF4", "ac": "#2D6BD6", "fg": "#18305A"},
+    "green":  {"bg": "#DEF6EB", "bd": "#A6DCC3", "ac": "#1C8F62", "fg": "#123A29"},
+    "pink":   {"bg": "#FDE4EF", "bd": "#F0B3CE", "ac": "#C93B7B", "fg": "#4F1834"},
+    "purple": {"bg": "#EDE7FF", "bd": "#C8BAF4", "ac": "#6B4FD8", "fg": "#2B2158"},
+    "orange": {"bg": "#FFEADA", "bd": "#F2C19A", "ac": "#CC6616", "fg": "#4A2A0F"},
+}
 
 
 # ---------------------------------------------------------------- 深色的其他風格
@@ -166,7 +195,7 @@ def hx(color: str) -> str:
     if STYLE == "dark":
         return color
     if MODE == "light":
-        return _LIGHT_MAP_UP.get(color.upper(), color)
+        return (_MIST_MAP_UP if STYLE == "mist" else _LIGHT_MAP_UP).get(color.upper(), color)
     return _toned(color, STYLE)
 
 
@@ -295,6 +324,10 @@ def _style_notes(style: str) -> dict[str, dict[str, str]]:
         return _LIGHT_NOTES
     if style == "cork":
         return _CORK_NOTES
+    if style == "mist":          # 接近白色的卡片，邊框帶顏色，放在藍灰底上清爽俐落
+        white = QColor("#FFFFFF")
+        return {k: {**v, "bg": _mix(white, QColor(v["ac"]), 0.09).name().upper(),
+                    "bd": _mix(white, QColor(v["ac"]), 0.42).name().upper()} for k, v in _MIST_NOTES.items()}
     if style == "contrast":
         out = {}
         for k, v in _DARK_NOTES.items():
@@ -312,9 +345,11 @@ def set_mode(mode: str) -> None:
     """切換色票（模組層級的常數與 NOTE_COLORS 會就地更新）。"""
     global MODE, STYLE, BORDER_W
     STYLE = mode if mode in STYLE_LABELS else "dark"
-    MODE = "light" if STYLE in ("light", "cork") else "dark"
+    MODE = "light" if STYLE in ("light", "mist", "cork") else "dark"
     if STYLE == "cork":
         consts = _CORK_CONST
+    elif STYLE == "mist":
+        consts = _MIST_CONST
     elif MODE == "light":
         consts = _LIGHT_CONST
     elif STYLE == "dark":
@@ -358,8 +393,9 @@ def _custom_colors(hexcode: str) -> dict[str, QColor]:
         h, s, l, _ = ac.getHslF()
         if l > 0.5:                     # 太亮的顏色在淺色底上看不清楚：壓暗當強調色
             ac = QColor.fromHslF(h, s, 0.42)
-        bg = _mix(QColor(hexcode), QColor("#FCFAF6"), 0.78)
-        bd = _mix(QColor(hexcode), QColor("#FCFAF6"), 0.55)
+        paper = QColor("#F9FBFE" if STYLE == "mist" else "#FCFAF6")
+        bg = _mix(QColor(hexcode), paper, 0.78)
+        bd = _mix(QColor(hexcode), paper, 0.55)
         fg = _mix(ac, QColor("#000000"), 0.6)
     else:
         h, s, l, _ = ac.getHslF()

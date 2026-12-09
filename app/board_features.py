@@ -32,7 +32,7 @@ SORT_OPTIONS = [
     ("type", "依類型"),
 ]
 THEME_OPTIONS = [("dark", "深色"), ("midnight", "午夜藍"), ("contrast", "高對比"),
-                 ("light", "淺色"), ("cork", "實體佈告欄"), ("system", "跟隨 Windows")]
+                 ("light", "淺色"), ("mist", "晨霧"), ("cork", "實體佈告欄"), ("system", "跟隨 Windows")]
 
 
 ALIGN_OPTIONS = [
@@ -2258,6 +2258,18 @@ class BoardFeatures:
             return max(1, int(self.storage.get_setting("backup_keep", 14)))
         except (TypeError, ValueError):
             return 14
+
+    def backup_schedule(self) -> tuple[str, str]:
+        """(模式, 時間)：模式 "startup" 每天第一次開啟、"time" 每天固定時間、"off" 關閉。"""
+        mode = self.storage.get_setting("auto_backup", "startup")
+        at = str(self.storage.get_setting("auto_backup_time", "18:00") or "18:00")
+        return (mode if mode in ("startup", "time", "off") else "startup"), at
+
+    def auto_backup_due(self) -> bool:
+        mode, at = self.backup_schedule()
+        if mode == "off":
+            return False
+        return self.storage.backup_due(24, at=at if mode == "time" else None)
 
     def backup_now(self, quiet: bool = False):
         try:

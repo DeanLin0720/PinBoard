@@ -710,12 +710,22 @@ class Storage:
                     except OSError:
                         pass
 
-    def backup_due(self, hours: float = 24.0) -> bool:
+    def backup_due(self, hours: float = 24.0, at: str | None = None, now: datetime | None = None) -> bool:
+        """at（"HH:MM"）：最近一次到了這個時間之後還沒備份過就要備份（錯過時間時下次開啟補做）；
+        否則距離上次備份滿 hours 小時。"""
         last = self.get_setting("last_backup")
         if not last:
             return True
+        now = now or datetime.now()
         try:
-            return datetime.now() - datetime.fromisoformat(last) >= timedelta(hours=hours)
+            last_dt = datetime.fromisoformat(last)
+            if at:
+                hh, mm = (int(x) for x in at.split(":"))
+                slot = now.replace(hour=hh, minute=mm, second=0, microsecond=0)
+                if now < slot:
+                    slot -= timedelta(days=1)
+                return last_dt < slot
+            return now - last_dt >= timedelta(hours=hours)
         except (TypeError, ValueError):
             return True
 

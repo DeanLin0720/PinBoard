@@ -45,6 +45,7 @@ class MainWindow(QMainWindow):
         self.tabs.rename_requested.connect(self.rename_board)
         self.tabs.delete_requested.connect(self.delete_board)
         self.tabs.move_requested.connect(self.move_board)
+        self.tabs.reorder_requested.connect(self.reorder_boards)
         self.board.board_switched.connect(lambda _: self.refresh_tabs())
         self.board.boards_changed.connect(self.refresh_tabs)
         self.board.filter_changed.connect(lambda _: self._sync_toolbar())
@@ -72,9 +73,9 @@ class MainWindow(QMainWindow):
         self._remind_timer.start()
         QTimer.singleShot(1500, self.check_reminders)
 
-        # 自動備份：啟動後與每小時檢查一次，距離上次備份滿 24 小時就備份
+        # 自動備份：啟動後與每分鐘檢查一次（每天第一次開啟，或每天指定的時間）
         self._backup_timer = QTimer(self)
-        self._backup_timer.setInterval(60 * 60 * 1000)
+        self._backup_timer.setInterval(60 * 1000)
         self._backup_timer.timeout.connect(self.auto_backup)
         self._backup_timer.start()
         QTimer.singleShot(4000, self.auto_backup)
@@ -269,6 +270,11 @@ class MainWindow(QMainWindow):
             self.storage.reorder_boards(ids)
             self.refresh_tabs()
 
+    def reorder_boards(self, ids: list[int]) -> None:
+        if ids != [b.id for b in self.storage.all_boards()]:
+            self.storage.reorder_boards(ids)
+        self.refresh_tabs()
+
     def delete_board(self, board_id: int) -> None:
         boards = self.storage.all_boards()
         cur = next((b for b in boards if b.id == board_id), None)
@@ -330,7 +336,9 @@ class MainWindow(QMainWindow):
     # ================================================================== 備份與主題
     def auto_backup(self) -> None:
         try:
-            due = self.storage.backup_due(24)
+            if self.board.backup_schedule()[0] == "off":
+                return
+            due = self.board.auto_backup_due()
         except sqlite3.Error:       # 資料庫已關閉（程式結束中）
             return
         if due:

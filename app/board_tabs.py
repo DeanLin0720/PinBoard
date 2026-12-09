@@ -1,8 +1,8 @@
 """多個佈告欄的分頁列（有兩個以上佈告欄時才顯示）。"""
 from __future__ import annotations
 
-from PySide6.QtCore import Qt, Signal
-from PySide6.QtWidgets import QButtonGroup, QFrame, QHBoxLayout, QPushButton
+from PySide6.QtCore import QEvent, Qt, QTimer, Signal
+from PySide6.QtWidgets import QApplication, QButtonGroup, QFrame, QHBoxLayout, QPushButton
 
 from . import theme
 
@@ -21,6 +21,7 @@ class BoardTabs(QFrame):
     rename_requested = Signal(int)
     delete_requested = Signal(int)
     move_requested = Signal(int, int)     # (佈告欄 id, 位移 -1 / +1)
+    reorder_requested = Signal(list)      # 拖曳排序後的佈告欄 id 順序
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -48,12 +49,14 @@ class BoardTabs(QFrame):
         self._tabs = []
         for i, b in enumerate(boards):
             t = BoardTab(b.name)
+            t.board_id = b.id
+            t.installEventFilter(self)
             t.setObjectName("boardTab")
             t.setCheckable(True)
             t.setChecked(b.id == current)
             t.setCursor(Qt.CursorShape.PointingHandCursor)
             t.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-            t.setToolTip("雙擊重新命名；右鍵更多選項" + (f"（Ctrl+{i + 1}）" if i < 9 else ""))
+            t.setToolTip("拖曳調整順序；雙擊重新命名；右鍵更多選項" + (f"（Ctrl+{i + 1}）" if i < 9 else ""))
             t.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
             t.clicked.connect(lambda _=False, bid=b.id: self.switch_requested.emit(bid))
             t.double_clicked.connect(lambda bid=b.id: self.rename_requested.emit(bid))
@@ -62,6 +65,48 @@ class BoardTabs(QFrame):
             self._group.addButton(t)
             self._lay.insertWidget(i, t)
             self._tabs.append(t)
+
+    # ---------------------------------------------------------------- 拖曳排序
+    def eventFilter(self, obj, e):  # noqa: N802
+        if obj not in self._tabs:
+            return False
+        t = e.type()
+        if t == QEvent.Type.MouseButtonPress and e.button() == Qt.MouseButton.LeftButton:
+            self._press = (obj, e.globalPosition().toPoint())
+            self._dragging = False
+        elif t == QEvent.Type.MouseMove and getattr(self, "_press", None) and self._press[0] is obj \
+                and e.buttons() & Qt.MouseButton.LeftButton and len(self._tabs) > 1:
+            g = e.globalPosition().toPoint()
+            if not self._dragging:
+                if (g - self._press[1]).manhattanLength() < QApplication.startDragDistance():
+                    return False
+                self._dragging = True
+                obj.setDown(False)
+                obj.setCursor(Qt.CursorShape.ClosedHandCursor)
+            self._drag_to(obj, self.mapFromGlobal(g).x())
+            return True
+        elif t == QEvent.Type.MouseButtonRelease and e.button() == Qt.MouseButton.LeftButton:
+            dragged = getattr(self, "_dragging", False)
+            self._press, self._dragging = None, False
+            if dragged:
+                obj.setDown(False)
+                obj.setCursor(Qt.CursorShape.PointingHandCursor)
+                ids = [tab.board_id for tab in self._tabs]
+                QTimer.singleShot(0, lambda: self.reorder_requested.emit(ids))
+                return True             # 不當成點擊
+        return False
+
+    def _drag_to(self, tab, x: int) -> None:
+        """把拖曳中的分頁移到游標所在的位置（越過其他分頁的中線就換位）。"""
+        others = [o for o in self._tabs if o is not tab]
+        idx = sum(1 for o in others if o.geometry().center().x() < x)
+        if self._tabs.index(tab) == idx:
+            return
+        self._tabs.remove(tab)
+        self._tabs.insert(idx, tab)
+        self._lay.removeWidget(tab)
+        self._lay.insertWidget(idx, tab)
+        self._lay.activate()
 
     def _menu(self, bid: int, tab, pos, idx: int, n: int) -> None:
         menu = theme.dark_menu(self)

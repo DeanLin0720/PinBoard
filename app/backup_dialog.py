@@ -7,9 +7,9 @@ from pathlib import Path
 
 from PySide6.QtCore import Qt, QUrl
 from PySide6.QtGui import QDesktopServices
-from PySide6.QtWidgets import (QAbstractItemView, QApplication, QCheckBox, QDialog, QFileDialog, QFrame,
-                               QHBoxLayout, QLabel, QListWidget, QListWidgetItem, QMessageBox, QPlainTextEdit,
-                               QPushButton, QVBoxLayout)
+from PySide6.QtWidgets import (QAbstractItemView, QApplication, QCheckBox, QComboBox, QDialog, QFileDialog,
+                               QFrame, QHBoxLayout, QLabel, QListWidget, QListWidgetItem, QMessageBox,
+                               QPlainTextEdit, QPushButton, QVBoxLayout)
 
 from . import icons, theme
 
@@ -50,12 +50,12 @@ class BackupDialog(QDialog):
         title = QLabel("備份")
         title.setObjectName("dialogTitle")
         root.addWidget(title)
-        hint = QLabel(f"每天第一次開啟程式時自動備份到程式旁的 backups 資料夾（開啟 OneDrive 時也複製一份過去），"
-                      f"各保留最新 {board.backup_keep()} 份。"
-                      "還原前會先把目前的資料另存一份。")
-        hint.setObjectName("dialogHint")
-        hint.setWordWrap(True)
-        root.addWidget(hint)
+        self.hint = QLabel()
+        self.hint.setObjectName("dialogHint")
+        self.hint.setWordWrap(True)
+        root.addWidget(self.hint)
+        root.addLayout(self._build_schedule_row())
+        self._update_hint()
         root.addWidget(self._build_cloud_box())
         self.list = QListWidget()
         self.list.setObjectName("trashList")
@@ -86,6 +86,50 @@ class BackupDialog(QDialog):
         self._reload()
         board.cloud_backup_state.connect(self._update_cloud)
         self._update_cloud()
+
+    # ---------------------------------------------------------------- 自動備份時間
+    SCHEDULES = (("startup", "每天第一次開啟程式時"), ("time", "每天固定時間"), ("off", "關閉自動備份"))
+
+    def _build_schedule_row(self) -> QHBoxLayout:
+        row = QHBoxLayout()
+        row.setSpacing(8)
+        row.addWidget(QLabel("自動備份："))
+        mode, at = self.board.backup_schedule()
+        self.schedule_combo = QComboBox()
+        for key, label in self.SCHEDULES:
+            self.schedule_combo.addItem(label, key)
+        self.schedule_combo.setCurrentIndex(next(i for i, (k, _) in enumerate(self.SCHEDULES) if k == mode))
+        self.time_edit = QComboBox()
+        slots = [f"{h:02d}:{m:02d}" for h in range(24) for m in (0, 30)]
+        if at not in slots:
+            slots = sorted(slots + [at])
+        self.time_edit.addItems(slots)
+        self.time_edit.setMaxVisibleItems(12)
+        self.time_edit.setCurrentText(at)
+        self.time_edit.setToolTip("到了這個時間自動備份；電腦當時沒開的話，下次開啟程式時補做")
+        row.addWidget(self.schedule_combo)
+        row.addWidget(self.time_edit)
+        row.addStretch(1)
+        self.time_edit.setVisible(mode == "time")
+        self.schedule_combo.currentIndexChanged.connect(self._schedule_changed)
+        self.time_edit.currentIndexChanged.connect(self._schedule_changed)
+        return row
+
+    def _schedule_changed(self, *_) -> None:
+        mode = self.schedule_combo.currentData()
+        self.time_edit.setVisible(mode == "time")
+        self.storage.set_setting("auto_backup", mode)
+        self.storage.set_setting("auto_backup_time", self.time_edit.currentText())
+        self._update_hint()
+
+    def _update_hint(self) -> None:
+        mode, at = self.board.backup_schedule()
+        when = {"startup": "每天第一次開啟程式時自動備份",
+                "time": f"每天 {at} 自動備份",
+                "off": "已關閉自動備份，只在按「立即備份」時備份"}[mode]
+        extra = "電腦當時沒開的話，下次開啟程式時補做。" if mode == "time" else ""
+        self.hint.setText(f"{when}到程式旁的 backups 資料夾（開啟 OneDrive 時也複製一份過去），"
+                          f"各保留最新 {self.board.backup_keep()} 份。{extra}還原前會先把目前的資料另存一份。")
 
     # ---------------------------------------------------------------- OneDrive
     def _build_cloud_box(self) -> QFrame:
