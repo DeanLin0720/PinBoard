@@ -178,7 +178,7 @@ class BackupDialog(QDialog):
         lay.setContentsMargins(12, 10, 12, 10)
         lay.setSpacing(6)
         self.sync_check = QCheckBox("和手機、其他電腦同步")
-        self.sync_check.setToolTip("透過 OneDrive 資料夾和其他裝置同步同一份佈告欄：每 5 分鐘、啟動、切回視窗與關閉時同步")
+        self.sync_check.setToolTip("透過同步資料夾（通常在 OneDrive 裡）和其他裝置同步同一份佈告欄：每 5 分鐘、啟動、切回視窗與關閉時同步")
         self.sync_check.setChecked(self.board.sync_enabled())
         self.sync_check.toggled.connect(self._toggle_sync)
         lay.addWidget(self.sync_check)
@@ -204,7 +204,77 @@ class BackupDialog(QDialog):
             row.addWidget(b)
         row.addStretch(1)
         lay.addLayout(row)
+
+        # 手機區網直連（lan_sync.py）
+        self.lan_check = QCheckBox("手機在同一個 Wi-Fi 時直接連到這台電腦同步（手機不用另外安裝 App）")
+        self.lan_check.setToolTip("手機版 PinBoard 在「資料與設定 → 和電腦同步」選「直接連電腦」，輸入下面的配對碼")
+        self.lan_check.setChecked(self.board.lan_enabled())
+        self.lan_check.toggled.connect(self._toggle_lan)
+        lay.addSpacing(4)
+        lay.addWidget(self.lan_check)
+        self.lan_info = QLabel()
+        self.lan_info.setWordWrap(True)
+        self.lan_info.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        lay.addWidget(self.lan_info)
+        self.lan_status = QLabel()
+        self.lan_status.setObjectName("dialogHint")
+        self.lan_status.setWordWrap(True)
+        lay.addWidget(self.lan_status)
+        row = QHBoxLayout()
+        row.setSpacing(6)
+        self.lan_code_btn = QPushButton("重新產生配對碼")
+        self.lan_code_btn.setObjectName("chipButton")
+        self.lan_code_btn.setToolTip("已配對的手機要重新輸入新的配對碼")
+        self.lan_code_btn.clicked.connect(self._new_lan_code)
+        row.addWidget(self.lan_code_btn)
+        row.addStretch(1)
+        lay.addLayout(row)
         return box
+
+    def _toggle_lan(self, on: bool) -> None:
+        self.storage.set_setting("lan_sync", on)
+        if on and not self.board.sync_enabled():
+            self.storage.set_setting("sync", True)          # 手機送來的修改要靠同步讀進來
+            self.sync_check.blockSignals(True)
+            self.sync_check.setChecked(True)
+            self.sync_check.blockSignals(False)
+            self.board.start_sync(quiet=True)
+        if not self.board.start_lan():
+            srv = self.board.lan_server()
+            self.board.message.emit(srv.last_error if srv else "無法開啟區網同步")
+        self._update_sync()
+
+    def _new_lan_code(self) -> None:
+        self.board.lan_new_code()
+        self._update_sync()
+
+    def _update_lan(self) -> None:
+        from . import lan_sync
+        on = self.board.lan_enabled()
+        srv = self.board.lan_server()
+        self.lan_info.setVisible(on)
+        self.lan_code_btn.setVisible(on)
+        if not on:
+            self.lan_status.setText("手機也可以用同步 App（例如 FolderSync）同步上面的資料夾")
+            return
+        ips = lan_sync.local_addresses()
+        port = srv.port if srv else lan_sync.DEFAULT_PORT
+        addr = "、".join(ips) if ips else "（找不到這台電腦的區網位址）"
+        self.lan_info.setText(
+            f"這台電腦：{addr}　連接埠 {port}<br>配對碼：<span style='font-size:15pt; font-weight:600; "
+            f"letter-spacing:1px'>{lan_sync.format_code(self.board.lan_code())}</span>")
+        last = self.storage.get_setting("lan_last") or {}
+        if srv is None or not srv.running:
+            status = f"無法開啟：{srv.last_error}" if srv and srv.last_error else "尚未開啟"
+        elif last.get("time"):
+            try:
+                when = f"{datetime.fromisoformat(last['time']):%Y/%m/%d %H:%M}"
+            except ValueError:
+                when = last["time"]
+            status = f"手機上次同步：{when}" + (f"（{last['device']}）" if last.get("device") else "")
+        else:
+            status = "等待手機連線。第一次開啟時 Windows 防火牆會詢問，請允許「私人網路」。"
+        self.lan_status.setText(status)
 
     def _update_sync(self) -> None:
         from . import cloud_backup
@@ -231,6 +301,7 @@ class BackupDialog(QDialog):
         else:
             status = "已開啟，還沒有同步"
         self.sync_status.setText(status)
+        self._update_lan()
 
     def _toggle_sync(self, on: bool) -> None:
         from . import cloud_backup
@@ -240,6 +311,12 @@ class BackupDialog(QDialog):
             self.sync_check.blockSignals(False)
             return
         self.storage.set_setting("sync", on)
+        if not on and self.board.lan_enabled():           # 不同步就讀不進手機的修改：區網直連一起關
+            self.storage.set_setting("lan_sync", False)
+            self.lan_check.blockSignals(True)
+            self.lan_check.setChecked(False)
+            self.lan_check.blockSignals(False)
+            self.board.start_lan()
         if on:
             self.board.start_sync(quiet=False)             # 開啟時馬上同步一次
         self._update_sync()
@@ -254,6 +331,8 @@ class BackupDialog(QDialog):
         same = default is not None and Path(d).resolve() == default.resolve()
         self.storage.set_setting("sync_dir", None if same else d)
         self.storage.set_setting("last_sync_error", None)
+        if self.board.lan_server() is not None:
+            self.board.lan_refresh()
         if start and self.board.sync_enabled():
             self.board.start_sync(quiet=False)
         self._update_sync()

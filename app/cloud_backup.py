@@ -83,8 +83,11 @@ def default_sync_dir() -> Path | None:
 
 
 def sync_dir(storage) -> Path | None:
+    """同步資料夾：自選的 → OneDrive 的 → 沒有 OneDrive 時用程式旁的 sync（只和手機區網直連時也能用）。"""
     custom = storage.get_setting("sync_dir")
-    return Path(custom) if custom else default_sync_dir()
+    if custom:
+        return Path(custom)
+    return default_sync_dir() or Path(storage.db_path).parent / "sync"
 
 
 def browse_root(storage) -> Path | None:

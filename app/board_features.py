@@ -2379,11 +2379,12 @@ class BoardFeatures:
 
         def work():
             try:
-                conn = sqlite3.connect(db, timeout=15)
-                try:
-                    res = sync.SyncEngine(conn, images, root).sync()
-                finally:
-                    conn.close()
+                with sync.LOCK:
+                    conn = sqlite3.connect(db, timeout=15)
+                    try:
+                        res = sync.SyncEngine(conn, images, root).sync()
+                    finally:
+                        conn.close()
             except Exception as ex:  # noqa: BLE001
                 res = ex
             try:
@@ -2403,12 +2404,16 @@ class BoardFeatures:
         root = cloud_backup.sync_dir(self.storage)
         if root is None:
             return
+        if not sync.LOCK.acquire(timeout=5):
+            return                                      # 手機正在同步：下次開啟會再寫出
         try:
             engine = sync.SyncEngine(self.storage.conn, self.storage.images_dir, root)
             engine.export_changes(sync.SyncResult())
             self.storage.conn.commit()
         except Exception:  # noqa: BLE001 - 關閉時同步失敗不阻擋關閉，下次開啟會再寫出
             self.storage.conn.rollback()
+        finally:
+            sync.LOCK.release()
 
     def _sync_failed(self, text: str, quiet: bool) -> None:
         prev = self.storage.get_setting("last_sync_error")
@@ -2436,11 +2441,96 @@ class BoardFeatures:
                 pend.setdefault(kind, set()).update(ids)
             self._sync_changes = pend
             self._sync_reload()
+        if getattr(self, "_sync_again", False):        # 同步期間手機又送來修改：再同步一次讀進來
+            self._sync_again = False
+            QTimer.singleShot(0, lambda: self.start_sync(quiet=True))
         if not quiet:
             parts = [f"收到 {res.applied} 筆", f"送出 {res.exported} 筆"]
             if res.pending or res.missing_images:
                 parts.append("部分資料或圖片還沒傳到，稍後會再同步")
             self.message.emit("已同步：" + "，".join(parts))
+        self.sync_state.emit()
+
+    # ------------------------------------------------------------ 手機區網直連（見 lan_sync.py）
+    def lan_enabled(self) -> bool:
+        return bool(self.storage.get_setting("lan_sync", False))
+
+    def lan_code(self) -> str:
+        from . import lan_sync
+        code = self.storage.get_setting("lan_code")
+        if not code:
+            code = lan_sync.new_code()
+            self.storage.set_setting("lan_code", code)
+        return code
+
+    def lan_new_code(self) -> str:
+        """重新產生配對碼：已配對的手機要重新輸入。"""
+        from . import lan_sync
+        self.storage.set_setting("lan_code", lan_sync.new_code())
+        self.lan_refresh()
+        return self.lan_code()
+
+    def lan_server(self):
+        return getattr(self, "_lan", None)
+
+    def lan_refresh(self) -> None:
+        """服務執行緒不能碰主執行緒的資料庫連線：把配對碼、資料夾、裝置代號先讀好給它。"""
+        from . import cloud_backup, sync_schema
+        self._lan_info = {"code": self.lan_code() if self.lan_enabled() else None,
+                          "root": cloud_backup.sync_dir(self.storage),
+                          "node": sync_schema.node(self.storage.conn)}
+
+    def start_lan(self) -> bool:
+        """依設定開啟或關閉區網服務。開啟失敗（連接埠被占用）時回傳 False。"""
+        from . import lan_sync
+        srv = self.lan_server()
+        if not self.lan_enabled():
+            if srv is not None:
+                srv.stop()
+                self._lan = None
+            self.sync_state.emit()
+            return True
+        self.lan_refresh()
+        if srv is None:
+            if not getattr(self, "_lan_connected", False):
+                self.lan_phone_done.connect(self._on_lan_phone_done)
+                self._lan_connected = True
+            port = int(self.storage.get_setting("lan_port", lan_sync.DEFAULT_PORT) or lan_sync.DEFAULT_PORT)
+            srv = lan_sync.LanServer(
+                get_code=lambda: self._lan_info["code"], get_root=lambda: self._lan_info["root"],
+                my_node=lambda: self._lan_info["node"], export=self._lan_export,
+                on_phone_done=lambda name: self.lan_phone_done.emit(name), port=port)
+            self._lan = srv
+        ok = srv.start()
+        self.sync_state.emit()
+        return ok
+
+    def stop_lan(self) -> None:
+        srv = self.lan_server()
+        if srv is not None:
+            srv.stop()
+            self._lan = None
+
+    def _lan_export(self, root) -> None:
+        """（服務執行緒）手機開始同步：先把這台電腦的修改寫出，用自己的資料庫連線。"""
+        import sqlite3
+        from . import sync
+        with sync.LOCK:
+            conn = sqlite3.connect(self.storage.db_path, timeout=15)
+            try:
+                sync.SyncEngine(conn, self.storage.images_dir, root).export_changes(sync.SyncResult())
+                conn.commit()
+            finally:
+                conn.close()
+
+    def _on_lan_phone_done(self, name: str) -> None:
+        """手機同步完：馬上讀入手機的修改（正在同步就等這次結束後再一次）。"""
+        from .storage import now_iso
+        self.storage.set_setting("lan_last", {"time": now_iso(), "device": name})
+        if not self.sync_enabled():
+            self.storage.set_setting("sync", True)
+        if not self.start_sync(quiet=True) and self.sync_busy():
+            self._sync_again = True
         self.sync_state.emit()
 
     def _user_busy(self) -> bool:

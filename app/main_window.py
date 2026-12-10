@@ -86,6 +86,7 @@ class MainWindow(QMainWindow):
         self._sync_timer.timeout.connect(self.auto_sync)
         self._sync_timer.start()
         QTimer.singleShot(2500, self.auto_sync)
+        QTimer.singleShot(1500, self.board.start_lan)      # 手機區網直連（有開才會啟動）
         # 主題選「跟隨 Windows」時，Windows 切換深淺色就跟著換
         self._theme_timer = QTimer(self)
         self._theme_timer.setInterval(4000)
@@ -418,6 +419,7 @@ class MainWindow(QMainWindow):
             t.stop()
         try:
             self.save_settings()
+            self.board.stop_lan()
             self.board.sync_on_close()
         finally:
             super().closeEvent(e)

@@ -13,12 +13,16 @@ import platform
 import re
 import shutil
 import sqlite3
+import threading
 import time
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from pathlib import Path
 
 from . import sync_schema
+
+# 同一台電腦同一時間只跑一個同步（背景同步、關閉時寫出、手機透過區網同步都會寫自己的資料夾）
+LOCK = threading.Lock()
 
 FORMAT = 1
 KINDS = ("board", "note", "group", "link")      # 套用順序：便利貼不參照群組，群組的收合清單參照便利貼
