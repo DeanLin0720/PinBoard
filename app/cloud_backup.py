@@ -75,6 +75,18 @@ def target_dir(storage) -> Path | None:
     return Path(custom) if custom else default_dir()
 
 
+def default_sync_dir() -> Path | None:
+    """同步（手機、其他電腦）的預設位置：OneDrive\\應用程式\\PinBoard\\sync。
+    Android 透過 Graph 的應用程式專屬資料夾（approot）寫到同一個地方。"""
+    root = detect_onedrive()
+    return apps_dir(root) / FOLDER_NAME / "sync" if root else None
+
+
+def sync_dir(storage) -> Path | None:
+    custom = storage.get_setting("sync_dir")
+    return Path(custom) if custom else default_sync_dir()
+
+
 def browse_root(storage) -> Path | None:
     """「從 OneDrive 還原」開啟的資料夾：所有電腦的備份都在這層底下。"""
     d = target_dir(storage)

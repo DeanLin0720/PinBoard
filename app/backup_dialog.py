@@ -57,6 +57,7 @@ class BackupDialog(QDialog):
         root.addLayout(self._build_schedule_row())
         self._update_hint()
         root.addWidget(self._build_cloud_box())
+        root.addWidget(self._build_sync_box())
         self.list = QListWidget()
         self.list.setObjectName("trashList")
         self.list.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
@@ -86,6 +87,8 @@ class BackupDialog(QDialog):
         self._reload()
         board.cloud_backup_state.connect(self._update_cloud)
         self._update_cloud()
+        board.sync_state.connect(self._update_sync)
+        self._update_sync()
 
     # ---------------------------------------------------------------- 自動備份時間
     SCHEDULES = (("startup", "每天第一次開啟程式時"), ("time", "每天固定時間"), ("off", "關閉自動備份"))
@@ -166,6 +169,101 @@ class BackupDialog(QDialog):
         row.addStretch(1)
         lay.addLayout(row)
         return box
+
+    # ---------------------------------------------------------------- 同步
+    def _build_sync_box(self) -> QFrame:
+        box = QFrame()
+        box.setObjectName("cloudBox")
+        lay = QVBoxLayout(box)
+        lay.setContentsMargins(12, 10, 12, 10)
+        lay.setSpacing(6)
+        self.sync_check = QCheckBox("和手機、其他電腦同步")
+        self.sync_check.setToolTip("透過 OneDrive 資料夾和其他裝置同步同一份佈告欄：每 5 分鐘、啟動、切回視窗與關閉時同步")
+        self.sync_check.setChecked(self.board.sync_enabled())
+        self.sync_check.toggled.connect(self._toggle_sync)
+        lay.addWidget(self.sync_check)
+        self.sync_path = QLabel()
+        self.sync_path.setObjectName("dialogHint")
+        self.sync_path.setWordWrap(True)
+        self.sync_path.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        lay.addWidget(self.sync_path)
+        self.sync_status = QLabel()
+        self.sync_status.setObjectName("dialogHint")
+        self.sync_status.setWordWrap(True)
+        lay.addWidget(self.sync_status)
+        row = QHBoxLayout()
+        row.setSpacing(6)
+        self.sync_now_btn = QPushButton("立即同步")
+        self.sync_now_btn.clicked.connect(lambda: self.board.start_sync(quiet=False))
+        change = QPushButton("變更資料夾…")
+        change.clicked.connect(self._choose_sync_dir)
+        self.sync_open_btn = QPushButton("開啟")
+        self.sync_open_btn.clicked.connect(self._open_sync_dir)
+        for b in (self.sync_now_btn, change, self.sync_open_btn):
+            b.setObjectName("chipButton")
+            row.addWidget(b)
+        row.addStretch(1)
+        lay.addLayout(row)
+        return box
+
+    def _update_sync(self) -> None:
+        from . import cloud_backup
+        st = self.storage
+        root = cloud_backup.sync_dir(st)
+        on = self.board.sync_enabled()
+        if root is None:
+            self.sync_path.setText("找不到這台電腦的 OneDrive 資料夾：請安裝並登入 OneDrive，或按「變更資料夾…」自己選擇")
+        else:
+            self.sync_path.setText(f"位置：{root}（每台裝置在裡面各有一個資料夾）")
+        self.sync_open_btn.setEnabled(root is not None and root.is_dir())
+        self.sync_now_btn.setEnabled(on and root is not None and not self.board.sync_busy())
+        if self.board.sync_busy():
+            status = "正在同步…"
+        elif not on:
+            status = "未開啟"
+        elif st.get_setting("last_sync_error"):
+            status = f"上次有問題：{st.get_setting('last_sync_error')}"
+        elif (last := st.get_setting("last_sync")):
+            try:
+                status = f"上次同步：{datetime.fromisoformat(last):%Y/%m/%d %H:%M}"
+            except ValueError:
+                status = "已開啟"
+        else:
+            status = "已開啟，還沒有同步"
+        self.sync_status.setText(status)
+
+    def _toggle_sync(self, on: bool) -> None:
+        from . import cloud_backup
+        if on and cloud_backup.sync_dir(self.storage) is None and not self._choose_sync_dir(start=False):
+            self.sync_check.blockSignals(True)
+            self.sync_check.setChecked(False)
+            self.sync_check.blockSignals(False)
+            return
+        self.storage.set_setting("sync", on)
+        if on:
+            self.board.start_sync(quiet=False)             # 開啟時馬上同步一次
+        self._update_sync()
+
+    def _choose_sync_dir(self, start: bool = True) -> bool:
+        from . import cloud_backup
+        cur = cloud_backup.sync_dir(self.storage) or cloud_backup.detect_onedrive()
+        d = QFileDialog.getExistingDirectory(self, "選擇同步資料夾（每台裝置都要選同一個）", str(cur) if cur else "")
+        if not d:
+            return False
+        default = cloud_backup.default_sync_dir()
+        same = default is not None and Path(d).resolve() == default.resolve()
+        self.storage.set_setting("sync_dir", None if same else d)
+        self.storage.set_setting("last_sync_error", None)
+        if start and self.board.sync_enabled():
+            self.board.start_sync(quiet=False)
+        self._update_sync()
+        return True
+
+    def _open_sync_dir(self) -> None:
+        from . import cloud_backup
+        d = cloud_backup.sync_dir(self.storage)
+        if d is not None and d.is_dir():
+            QDesktopServices.openUrl(QUrl.fromLocalFile(str(d)))
 
     def _update_cloud(self) -> None:
         from . import cloud_backup

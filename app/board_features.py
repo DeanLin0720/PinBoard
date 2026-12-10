@@ -2353,6 +2353,166 @@ class BoardFeatures:
             self.message.emit("已備份到 OneDrive")
         self.cloud_backup_state.emit()
 
+    # ------------------------------------------------------------ 同步（手機、其他電腦，見 sync.py）
+    def sync_enabled(self) -> bool:
+        return bool(self.storage.get_setting("sync", False))
+
+    def sync_busy(self) -> bool:
+        return getattr(self, "_sync_busy", False)
+
+    def start_sync(self, quiet: bool = True) -> bool:
+        """在背景執行緒同步（用另一條資料庫連線）。已在同步中或找不到資料夾時回傳 False。"""
+        import sqlite3
+        import threading
+        from . import cloud_backup, sync
+        if self.sync_busy():
+            return False
+        if not getattr(self, "_sync_connected", False):
+            self.sync_done.connect(self._on_sync_done)
+            self._sync_connected = True
+        root = cloud_backup.sync_dir(self.storage)
+        if root is None:
+            self._sync_failed("找不到 OneDrive 資料夾：請確認已安裝並登入 OneDrive，或在備份視窗選擇資料夾", quiet)
+            return False
+        self._sync_busy = True
+        db, images = self.storage.db_path, self.storage.images_dir
+
+        def work():
+            try:
+                conn = sqlite3.connect(db, timeout=15)
+                try:
+                    res = sync.SyncEngine(conn, images, root).sync()
+                finally:
+                    conn.close()
+            except Exception as ex:  # noqa: BLE001
+                res = ex
+            try:
+                self.sync_done.emit((res, quiet))          # 跨執行緒：排進主執行緒處理
+            except RuntimeError:
+                pass                                        # 程式已關閉
+
+        threading.Thread(target=work, daemon=True, name="onedrive-sync").start()
+        self.sync_state.emit()
+        return True
+
+    def sync_on_close(self) -> None:
+        """關閉程式時把最後的修改寫出去（同一條連線、在主執行緒）。"""
+        from . import cloud_backup, sync
+        if not self.sync_enabled() or self.sync_busy():
+            return
+        root = cloud_backup.sync_dir(self.storage)
+        if root is None:
+            return
+        try:
+            engine = sync.SyncEngine(self.storage.conn, self.storage.images_dir, root)
+            engine.export_changes(sync.SyncResult())
+            self.storage.conn.commit()
+        except Exception:  # noqa: BLE001 - 關閉時同步失敗不阻擋關閉，下次開啟會再寫出
+            self.storage.conn.rollback()
+
+    def _sync_failed(self, text: str, quiet: bool) -> None:
+        prev = self.storage.get_setting("last_sync_error")
+        self.storage.set_setting("last_sync_error", text)
+        if not quiet or prev != text:       # 自動同步同樣的錯誤只提示一次
+            self.message.emit(f"同步失敗：{text}")
+        self.sync_state.emit()
+
+    def _on_sync_done(self, payload) -> None:
+        import sqlite3
+        from .storage import now_iso
+        res, quiet = payload
+        self._sync_busy = False
+        try:
+            if isinstance(res, Exception):
+                self._sync_failed(str(res) or type(res).__name__, quiet)
+                return
+            self.storage.set_setting("last_sync", now_iso())
+            self.storage.set_setting("last_sync_error", "；".join(res.errors) or None)
+        except sqlite3.Error:
+            return                          # 資料庫已關閉（程式結束中）
+        if res.applied:
+            pend = getattr(self, "_sync_changes", None) or {}
+            for kind, ids in res.changed.items():
+                pend.setdefault(kind, set()).update(ids)
+            self._sync_changes = pend
+            self._sync_reload()
+        if not quiet:
+            parts = [f"收到 {res.applied} 筆", f"送出 {res.exported} 筆"]
+            if res.pending or res.missing_images:
+                parts.append("部分資料或圖片還沒傳到，稍後會再同步")
+            self.message.emit("已同步：" + "，".join(parts))
+        self.sync_state.emit()
+
+    def _user_busy(self) -> bool:
+        from PySide6.QtWidgets import QLineEdit, QPlainTextEdit, QTextEdit
+        if QApplication.activeModalWidget() is not None or QApplication.mouseButtons() != Qt.MouseButton.NoButton:
+            return True
+        if self._drag or self._gdrag or self._link_drag or self._band is not None or self._anims_running():
+            return True
+        return isinstance(QApplication.focusWidget(), (QLineEdit, QTextEdit, QPlainTextEdit))
+
+    def _sync_reload(self) -> None:
+        """套用了別台的變更：使用者沒在操作時更新畫面（正在拖曳、編輯時稍後再試）。
+        只有便利貼變動時只更新那幾張；群組、連線、佈告欄有變動時整個重新載入。"""
+        changes = getattr(self, "_sync_changes", None)
+        if not changes:
+            return
+        if self._user_busy():
+            if not getattr(self, "_sync_retry", False):
+                self._sync_retry = True
+                QTimer.singleShot(1000, self._sync_retry_reload)
+            return
+        self._sync_changes = {}
+        if set(changes) <= {"note"}:
+            self._sync_update_notes(changes["note"])
+            return
+        ids = [b.id for b in self.storage.all_boards()]
+        if not ids:
+            from .storage import now_iso
+            self.storage.conn.execute("INSERT INTO boards (name, sort, created_at) VALUES ('佈告欄', 0, ?)",
+                                      (now_iso(),))
+            self.storage.conn.commit()
+            ids = [b.id for b in self.storage.all_boards()]
+        if self.storage.board_id not in ids:
+            self.storage.set_current_board(ids[0])
+        scroll = self.view.scroll_pos()
+        self.reload_all()
+        QTimer.singleShot(0, lambda: self.view.set_scroll_pos(*scroll))
+
+    def _sync_retry_reload(self) -> None:
+        self._sync_retry = False
+        self._sync_reload()
+
+    def _sync_update_notes(self, ids: set[int]) -> None:
+        """只更新別台改過的便利貼（不重新排列：位置以別台為準，避免兩邊來回改位置）。"""
+        board_id = self.storage.board_id
+        gone = []
+        for nid in ids:
+            note = self.storage.get_note(nid)
+            w = self.notes.get(nid)
+            show = note is not None and not note.deleted and not note.archived and note.board_id == board_id
+            if w is not None and not show:
+                w.hide()
+                w.deleteLater()
+                self.notes.pop(nid, None)
+                gone.append(nid)
+            elif w is not None:
+                w.note = note
+                w.refresh()
+                w.apply_geometry()
+                self._apply_visibility(w)
+            elif show:
+                self._make_widget(note)
+        if gone:
+            self._forget_hidden(gone)
+            self.selection -= set(gone)
+        self._restack()
+        self.refresh_group_counts()
+        self.update_extent()
+        self._emit_counts()
+        self.load_links()
+        self.boards_changed.emit()
+
     def open_backups(self) -> None:
         from .backup_dialog import BackupDialog
         BackupDialog(self).exec()

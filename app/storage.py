@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import platform
 import shutil
 import sqlite3
 import tempfile
@@ -10,6 +11,8 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Iterable
+
+from . import sync_schema
 
 NOTE_TYPES = ("text", "img", "link", "file", "section")
 
@@ -136,6 +139,8 @@ class Note:
     repeat: str = ""
     ocr_text: str = ""
     unfold: int = 0
+    uid: str = ""       # 全域 id（同步用）
+    ver: str = ""       # 混合邏輯時鐘（同步用）
 
     def tag_list(self) -> list[str]:
         return [t for t in (s.strip() for s in self.tags.split(",")) if t]
@@ -161,6 +166,8 @@ class Group:
     hidden_ids: str = ""
     archived: int = 0
     archived_ids: str = ""
+    uid: str = ""
+    ver: str = ""
 
 
 @dataclass
@@ -169,6 +176,8 @@ class BoardInfo:
     name: str
     sort: int
     created_at: str
+    uid: str = ""
+    ver: str = ""
 
 
 _GROUP_UPDATABLE = {"kind", "name", "color", "x", "y", "width", "height", "z", "collapsed", "board_id", "parent_id", "hidden_ids"}
@@ -280,6 +289,10 @@ class Storage:
                 self.conn.execute(f"ALTER TABLE links ADD COLUMN {name} TEXT NOT NULL DEFAULT 'n'")
         if "route" not in cols:
             self.conn.execute("ALTER TABLE links ADD COLUMN route TEXT NOT NULL DEFAULT ''")
+        # 同步用的全域 id、混合邏輯時鐘與刪除紀錄（見 sync_schema.py）；第一次加上時先備份
+        if "uid" not in {r[1] for r in self.conn.execute("PRAGMA table_info(notes)")}:
+            backup_once()
+        sync_schema.upgrade(self.conn, "win:" + platform.node())
 
     def close(self) -> None:
         try:
@@ -926,6 +939,17 @@ def seed_samples(storage: Storage) -> bool:
     if storage.count_all() > 0 or storage.get_setting("seeded", False):
         return False
     from .guide import add_guide
-    add_guide(storage, 40.0, 40.0)
+    gid, note_ids = add_guide(storage, 40.0, 40.0)
+    # 記下使用說明的 uid 與內容指紋：新裝置第一次同步時，內容沒改過的使用說明會被刪掉，不會在每台都多一份
+    from .sync import fingerprint
+    guide = {}
+    for i in note_ids:
+        n = storage.get_note(i)
+        if n is not None:
+            guide[n.uid] = fingerprint(n.title, n.body)
+    g = storage.get_group(gid)
+    if g is not None:
+        guide[g.uid] = fingerprint(g.name, "")
+    storage.set_setting("guide_uids", guide)
     storage.set_setting("seeded", True)
     return True

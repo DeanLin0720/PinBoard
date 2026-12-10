@@ -99,6 +99,8 @@ class Board(BoardFeatures, QWidget):
     message = Signal(str)
     cloud_backup_done = Signal(object)   # 背景 OneDrive 備份完成 (結果或例外, quiet)
     cloud_backup_state = Signal()        # OneDrive 備份狀態改變（備份視窗更新）
+    sync_done = Signal(object)           # 背景同步完成 (SyncResult 或例外, quiet)
+    sync_state = Signal()                # 同步狀態改變（備份視窗更新）
     theme_changed = Signal(str)        # 切換深色／淺色主題
 
     def __init__(self, storage: Storage, view: "BoardView"):

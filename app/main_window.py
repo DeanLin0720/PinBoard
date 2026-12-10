@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import sqlite3
+from datetime import datetime
 
 from PySide6.QtCore import QByteArray, QEvent, Qt, QTimer
 from PySide6.QtGui import QKeySequence, QShortcut
@@ -79,6 +80,12 @@ class MainWindow(QMainWindow):
         self._backup_timer.timeout.connect(self.auto_backup)
         self._backup_timer.start()
         QTimer.singleShot(4000, self.auto_backup)
+        # 同步（手機、其他電腦）：啟動後、每 5 分鐘、切回視窗時（距上次超過 1 分鐘）
+        self._sync_timer = QTimer(self)
+        self._sync_timer.setInterval(5 * 60 * 1000)
+        self._sync_timer.timeout.connect(self.auto_sync)
+        self._sync_timer.start()
+        QTimer.singleShot(2500, self.auto_sync)
         # 主題選「跟隨 Windows」時，Windows 切換深淺色就跟著換
         self._theme_timer = QTimer(self)
         self._theme_timer.setInterval(4000)
@@ -346,6 +353,26 @@ class MainWindow(QMainWindow):
         elif self.board.cloud_backup_enabled() and self.board.cloud_backup_due(24):
             self.board.start_cloud_backup(quiet=True)      # 剛開啟或上次沒成功：用最新的本機備份
 
+    def auto_sync(self, min_gap: float = 0) -> None:
+        try:
+            if not self.board.sync_enabled():
+                return
+            last = self.storage.get_setting("last_sync")
+        except sqlite3.Error:       # 資料庫已關閉（程式結束中）
+            return
+        if min_gap and last:
+            try:
+                if (datetime.now() - datetime.fromisoformat(last)).total_seconds() < min_gap:
+                    return
+            except ValueError:
+                pass
+        self.board.start_sync(quiet=True)
+
+    def changeEvent(self, e):  # noqa: N802
+        if e.type() == QEvent.Type.ActivationChange and self.isActiveWindow():
+            QTimer.singleShot(0, lambda: self.auto_sync(min_gap=60))
+        super().changeEvent(e)
+
     def _follow_system_theme(self) -> None:
         try:
             if self.storage.get_setting("theme", "dark") != "system":
@@ -387,9 +414,10 @@ class MainWindow(QMainWindow):
         s.set_setting("filter", self.board.filter_type)
 
     def closeEvent(self, e):  # noqa: N802
-        for t in (self._remind_timer, self._backup_timer, self._theme_timer):
+        for t in (self._remind_timer, self._backup_timer, self._theme_timer, self._sync_timer):
             t.stop()
         try:
             self.save_settings()
+            self.board.sync_on_close()
         finally:
             super().closeEvent(e)
